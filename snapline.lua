@@ -6,6 +6,7 @@
 --          '⇡?' upstream set but ahead/behind unknown (upstream gone or ahead_behind=false)
 --          '…' first status for this repo is still collecting     '~Nd' time since last fetch
 --          '≥N' status entry limit reached (shown counts are lower bounds)
+--          'git?' Git collection failed
 --          'async-off' Clink prompt.async is disabled, so blocking Git is suppressed
 -- In-progress git state indicator (yellow unicode char): rebase/am/merge/cherry-pick/revert/bisect;
 -- rebase/am operations include progress when Git exposes it, e.g. Ri3/12.
@@ -20,8 +21,8 @@ if not (clink and git and settings and console and io.popenyield and os.findfile
     and clink.promptfilter and clink.refilterprompt and clink.onbeginedit and clink.onendedit
     and clink.onfilterinput and clink.getclinkprompt and clink.runcoroutineuntilcomplete
     and clink.setcoroutineinterval and clink.setcoroutinename
-    and git.getgitdir and git.getcommondir and git.getbranch and git.getaction and git.makecommand
-    and os.getdrivetype and os.geterrorlevel and os.getalias and os.isfile and os.chdir
+    and git.isgitdir and git.getbranch and git.makecommand and path and path.normalise and path.getdirectory
+    and os.isdir and os.getfullpathname and os.getdrivetype and os.geterrorlevel and os.getalias and os.isfile and os.chdir
     and console.cellcount and console.getwidth) then
     return
 end
@@ -74,6 +75,7 @@ local config = {
         ahead      = '⇡%d',
         behind     = '⇣%d',
         ab_unknown = '⇡?',   -- upstream configured but counts unknown (gone or ahead_behind=false)
+        failed     = 'git?', -- collection failed; the last result is unverified
         pending    = '…',    -- shown while the first status for a repo is still collecting
         truncated  = '≥%d',  -- status entry limit reached; counts are lower bounds
         async_off  = 'async-off', -- prompt.async=false: never block by falling back to io.popen
@@ -277,8 +279,9 @@ local function path_key(p)
     return type(p) == 'string' and p:gsub('[/\\]+', '\\'):gsub('\\+$', ''):lower() or ''
 end
 
-local function repo_key(gd, common)
-    return path_key(gd) .. '\0' .. path_key(common or gd)
+local function repo_key(gd, common, root, index)
+    -- Git supplies canonical paths. Preserve case for case-sensitive NTFS directories.
+    return table.concat({gd or '', common or gd or '', root or '', index or ''}, '\0')
 end
 
 -- true when any given path is on a network drive
@@ -331,7 +334,7 @@ local function file_sample(p, tail_bytes)
     local f = io.open(p, 'rb')
     if not f then return '-' end
     local size = f:seek('end')
-    local content = size and f:seek('set', size > tail_bytes and size - tail_bytes or 0) and f:read('*a')
+    local content = size and f:seek('set', size > tail_bytes and size - tail_bytes or 0) and (f:read(tail_bytes) or '')
     f:close()
     return content and (size .. ':' .. content) or '-'
 end
@@ -394,14 +397,13 @@ end
 -- started with is still current.
 local state_version = 0
 
-local function new_repo(gd, common, workspace_dir, root)
-    state_version = state_version + 1
+local function new_repo(gd, common, root, index, submodule)
     local is_worktree = not paths_equal(common, gd)
     return {
-        git_dir = gd, common_dir = common, workspace_dir = workspace_dir, root = root,
-        key = repo_key(gd, common),
+        git_dir = gd, common_dir = common, root = root, index = index,
+        key = repo_key(gd, common, root, index),
         is_worktree = is_worktree,
-        is_submodule = not is_worktree and workspace_dir ~= nil and not paths_equal(workspace_dir, gd),
+        is_submodule = submodule,
         remote = false,          -- cwd or git metadata on a network drive
         branch = nil,
         action = nil, action_step = nil, action_total = nil,
@@ -500,34 +502,32 @@ end
 
 -- ===== repository identity, action and state (synchronous, prompt boundary) =====
 
-local function refresh_identity(gd, workspace_dir, root)
-    local repo = cache.repo
-    local common = repo and not repo.identity_stale and paths_equal(repo.git_dir, gd) and repo.common_dir
-        or git.getcommondir() or gd
-    if repo and repo.key == repo_key(gd, common) then
-        repo.git_dir, repo.common_dir, repo.workspace_dir, repo.root = gd, common, workspace_dir, root
-        repo.identity_stale = false
-    else
-        repo = new_repo(gd, common, workspace_dir, root)
-        cache.repo = repo
-    end
-    -- Passing git_dir avoids another upward directory scan.  The fast flag
-    -- prevents Clink from spawning synchronous git in reftable repos;
-    -- porcelain status supplies the real branch asynchronously.
-    local branch = git.getbranch(gd, true)
-    if branch and branch ~= '.invalid' then
-        if repo.branch and repo.branch ~= branch then
-            repo.status = new_status()
-        end
-        repo.branch = branch
-    end
+-- Read action markers from the very same Git directory as the status.
+-- git.getaction() would walk upward again from the coroutine's logical cwd.
+local function progress(dir, name)
+    local f = io.open(join(dir, name), 'rb')
+    if not f then return end
+    local n = tonumber(f:read(32))
+    f:close()
+    return n
 end
 
 local function refresh_action(repo)
-    local ok, action, step, total = pcall(git.getaction)
-    repo.action = ok and action or nil
-    repo.action_step = ok and tonumber(step) or nil
-    repo.action_total = ok and tonumber(total) or nil
+    local gd = repo.git_dir
+    local merge, apply = join(gd, 'rebase-merge'), join(gd, 'rebase-apply')
+    local action, step, total
+    if os.isdir(merge) then
+        action = os.isfile(join(merge, 'interactive')) and 'rebase-i' or 'rebase-m'
+        step, total = progress(merge, 'msgnum'), progress(merge, 'end')
+    elseif os.isdir(apply) then
+        action = os.isfile(join(apply, 'rebasing')) and 'rebase'
+            or (os.isfile(join(apply, 'applying')) and 'am' or 'am/rebase')
+        step, total = progress(apply, 'next'), progress(apply, 'last')
+    elseif os.isfile(join(gd, 'MERGE_HEAD')) then action = 'merging'
+    elseif os.isfile(join(gd, 'CHERRY_PICK_HEAD')) then action = 'cherry-picking'
+    elseif os.isfile(join(gd, 'REVERT_HEAD')) then action = 'reverting'
+    elseif os.isfile(join(gd, 'BISECT_LOG')) then action = 'bisecting' end
+    repo.action, repo.action_step, repo.action_total = action, step, total
 end
 
 local function refresh_state(repo)
@@ -536,9 +536,9 @@ local function refresh_state(repo)
     local function add(on, symbol, sgr)
         if on and symbol ~= '' then parts[#parts + 1] = sgr .. symbol .. color.reset end
     end
-    add(os.isfile(join(repo.git_dir, 'index.lock')), symbols.index_lock, color.dirty)
+    add(os.isfile(repo.index .. '.lock'), symbols.index_lock, color.dirty)
     add(os.isfile(join(repo.common_dir, 'shallow')), symbols.shallow, color.state)
-    add(os.isfile(join(repo.git_dir, 'info', 'sparse-checkout')), symbols.sparse, color.state)
+    add(repo.sparse, symbols.sparse, color.state)
     add(repo.is_worktree, symbols.worktree, color.state)
     add(repo.is_submodule, symbols.submodule, color.state)
     repo.state_prompt = concat(parts, ' ')
@@ -556,7 +556,7 @@ local function refresh_fetch_age(repo, force)
     repo.fetch_age_prompt = ''
     local min_age = config.fetch_age_min
     if not min_age or min_age <= 0 then return end
-    local mtime = file_mtime(join(repo.common_dir, 'FETCH_HEAD'))
+    local mtime = file_mtime(join(repo.git_dir, 'FETCH_HEAD'))
     local age = mtime and os.time() - mtime
     if not age or age < min_age then return end
     local text = age >= 86400 and format('%dd', floor(age / 86400)) or format('%dh', floor(age / 3600))
@@ -564,47 +564,60 @@ local function refresh_fetch_age(repo, force)
 end
 
 -- Refresh everything synchronous once per prompt boundary, never per render.
+local function marker_exists(marker)
+    return marker and (os.isdir(marker) or os.isfile(marker))
+end
+
 local function refresh_runtime_cache()
     local cwd = os.getcwd() or ''
-    local repo = cache.repo
-    -- Blank/read-only commands in an unchanged repository reuse all identity,
-    -- action and state data.  The idle watcher owns external metadata
-    -- changes, so repeating synchronous filesystem probes here adds latency
-    -- without improving the result.
-    if cwd == cache.cwd and last_input_neutral and repo and not repo.identity_stale then
-        refresh_python_env()
-        return
-    end
-    -- A single metadata lookup on a disconnected UNC path can take far longer
-    -- than the complete prompt budget.  Prefer a functional local prompt to a
-    -- Git-enriched prompt that can freeze input; remote Git is explicit opt-in.
-    local gd, workspace_dir, root
-    if config.enable_remote_repos or not any_remote(cwd) then
-        gd, workspace_dir, root = git.getgitdir()
-        if gd and not config.enable_remote_repos and any_remote(gd) then gd = nil end
-    end
-    if cwd ~= cache.cwd then
-        -- git status is repo-wide, so it stays valid across cd within the
-        -- same repo: the repo object is kept and only the shown dir changes
-        if not (gd and repo and paths_equal(gd, repo.git_dir)) then
-            cache = new_cache()
-        end
-        cache.cwd = cwd
-    end
     refresh_python_env()
-    if not gd then
-        cache.repo = nil
+    local env = table.concat({getenv('GIT_DIR') or '', getenv('GIT_WORK_TREE') or '',
+        getenv('GIT_COMMON_DIR') or '', getenv('GIT_INDEX_FILE') or '',
+        getenv('GIT_CEILING_DIRECTORIES') or ''}, '\0')
+    local repo = cache.repo
+    local moved = cwd ~= cache.cwd or env ~= cache.env
+    if not moved and last_input_neutral and not (repo and repo.identity_stale) and
+        (repo or (cache.checked_at and clock() - cache.checked_at < config.blank_input_reuse_age and
+            not marker_exists(cache.missing_marker))) then
         return
     end
-    refresh_identity(gd, workspace_dir, root)
-    repo = cache.repo
-    repo.remote = any_remote(cwd, gd, repo.common_dir)
-    if repo.remote and not config.enable_remote_repos then
-        cache.repo = nil
+    if moved then state_version = state_version + 1 end
+    cache.cwd, cache.env, cache.missing_marker = cwd, env, nil
+    if not config.enable_remote_repos and any_remote(cwd, getenv('GIT_DIR'),
+        getenv('GIT_COMMON_DIR'), getenv('GIT_WORK_TREE'), getenv('GIT_INDEX_FILE')) then
+        cache.repo, cache.previous = nil, nil
         return
     end
-    refresh_action(repo)
-    refresh_state(repo)
+    -- A direct root probe is bounded. Never walk ancestors on the input thread.
+    -- Only Git can resolve a junction to a subdirectory, or an overridden worktree.
+    local gd
+    if env == '\0\0\0\0' and not os.isfile(join(cwd, '.git')) then
+        gd = git.isgitdir(cwd)
+    end
+    if not moved and repo and gd and repo.git_dir == gd and
+        not repo.identity_stale and repo.root == cwd then
+        local branch = git.getbranch(gd, true)
+        if branch and branch ~= '.invalid' and branch ~= repo.branch then
+            repo.status = new_status()
+            repo.branch = branch
+        end
+        return
+    end
+    if not moved and repo and repo.discover and paths_equal(gd, repo.git_dir) then return end
+    cache.previous = repo and not repo.discover and repo or cache.previous
+    if gd and not config.enable_remote_repos and any_remote(gd) then
+        cache.repo, cache.previous = nil, nil
+        return
+    end
+    repo = new_repo(gd, gd, gd and cwd, gd and join(gd, 'index'))
+    if gd then
+        local branch = git.getbranch(gd, true)
+        repo.branch = branch ~= '.invalid' and branch or nil
+        refresh_action(repo)
+        refresh_state(repo)
+    end
+    repo.discover = true
+    cache.repo = repo
 end
 
 -- ===== git status via a single porcelain=v2 run =====
@@ -628,6 +641,7 @@ end
 local function should_scan_untracked(status)
     local interval = config.untracked_refresh_interval
     if interval == false then return false end
+    if status.untracked_truncated then return true end
     if interval <= 0 then return true end
     return not status.untracked_at or clock() - status.untracked_at >= interval
 end
@@ -667,6 +681,20 @@ local function changed(c)
     return c and c ~= B_DOT and c ~= B_SPACE
 end
 
+local function read_git(args, mode, reader)
+    local f, close = io.popenyield(git.makecommand(args), mode)
+    if not f then return nil end
+    local ok, result = pcall(reader, f)
+    local success, _, code
+    if close then success, _, code = close() else success, _, code = f:close() end
+    if ok and success then return result end
+    return nil, code, ok and result or nil
+end
+
+local function git_output(args)
+    return read_git(args, 'rt', function (f) return f:read('*a') end)
+end
+
 local function read_status_porcelain(info, scan_untracked)
     local file, pclose = io.popenyield(status_command(scan_untracked), 'rt')
     if not file then return false end
@@ -676,7 +704,7 @@ local function read_status_porcelain(info, scan_untracked)
     local conflicted, deleted, modified, renamed, staged, tracked, untracked = 0, 0, 0, 0, 0, 0, 0
     local limit = config.status_entry_limit
     local parse_ok = pcall(function ()
-        while true do
+        while info.version == state_version do
             local line = file:read('*l')
             if line == nil then break end
 
@@ -722,13 +750,13 @@ local function read_status_porcelain(info, scan_untracked)
                     -- worktree state.  A path such as MM, AM, or RM must
                     -- contribute to both relevant prompt categories.
                     if x == B_D or y == B_D then deleted = deleted + 1 end
-                    if x == B_R or x == B_C then renamed = renamed + 1 end
+                    if x == B_R or x == B_C or y == B_R or y == B_C then renamed = renamed + 1 end
                     if changed(x) and x ~= B_D and x ~= B_R and x ~= B_C then
                         staged = staged + 1
                     end
                     if y == B_M or y == B_T then
                         modified = modified + 1
-                    elseif changed(y) and y ~= B_D then
+                    elseif changed(y) and y ~= B_D and y ~= B_R and y ~= B_C then
                         tracked = tracked + 1
                     end
                 end
@@ -747,10 +775,15 @@ local function read_status_porcelain(info, scan_untracked)
     -- which returns no pclose.
     local close_ok
     if pclose then close_ok = pclose() else close_ok = file:close() end
-    if not parse_ok or not close_ok then return false end
+    if info.version ~= state_version or not parse_ok or not close_ok or not info.branch then return false end
 
     if info.branch == '(detached)' and oid and oid ~= '(initial)' then
-        info.branch = oid:sub(1, 7)
+        local head = git.getbranch(info.git_dir, true)
+        if not head or head == '.invalid' then
+            head = trim(git_output('symbolic-ref --quiet HEAD'))
+            head = head and head:match('^refs/heads/(.+)$')
+        end
+        if head ~= '(detached)' then info.branch = oid:sub(1, 7) end
     end
     info.conflicted, info.deleted, info.modified, info.renamed = conflicted, deleted, modified, renamed
     info.staged, info.tracked, info.untracked = staged, tracked, untracked
@@ -758,31 +791,29 @@ local function read_status_porcelain(info, scan_untracked)
 end
 
 -- One status snapshot of the repository under the current cwd.  Returns the
--- info table, or nil plus the observed git dir (false when not in a repo).
+-- info table, or nil when Git did not return a usable status.
 -- 'status' supplies the throttled untracked count reused between full scans.
-local function collect_status(status)
-    local gd, workspace_dir, root = git.getgitdir()
-    if not gd then return nil, false end
-    local common = git.getcommondir() or gd
+local function collect_status(status, repo)
+    repo = repo or cache.repo
+    if not repo or not repo.git_dir then return nil end
     local info = {
-        git_dir = gd, common_dir = common, workspace_dir = workspace_dir, root = root,
-        key = repo_key(gd, common),
+        version = state_version, git_dir = repo.git_dir,
         branch = nil, upstream = nil, has_ab = false, ahead = 0, behind = 0,
         stash_count = 0, truncated = false,
     }
     local scan_untracked = should_scan_untracked(status)
     if not read_status_porcelain(info, scan_untracked) then
-        return nil, gd
+        return nil
     end
     if not scan_untracked then
         info.untracked = status.untracked_count
-        info.truncated = info.truncated or status.untracked_truncated
     end
     info.untracked_refreshed = scan_untracked
     info.dirty_dir = info.untracked > 0
+    if info.truncated and not info.dirty_dir then info.dirty_dir = nil end
     info.dirty_branch = info.dirty_dir or info.conflicted > 0 or info.modified > 0 or
         info.renamed > 0 or info.deleted > 0 or info.staged > 0 or info.tracked > 0
-    return info, gd
+    return info
 end
 
 -- stringify git status info; color is applied at render time so a pending
@@ -828,80 +859,170 @@ end
 -- the collector rejects a status whose inputs changed while git was running.
 -- Ordinary prompt rendering never computes it.
 
--- length-prefix every part so concatenation is unambiguous
+-- Include all bytes of small mutable metadata. For larger files, bound each
+-- probe and arrange a periodic async reconciliation for same-size rewrites.
+local function metadata_stamp(p)
+    local f = io.open(p, 'rb')
+    if not f then return '-' end
+    local size = f:seek('end')
+    local sample = ''
+    if size and f:seek('set', 0) then
+        sample = f:read(16384) or ''
+        if size > #sample and f:seek('set', size - 512) then
+            sample = sample .. (f:read(512) or '')
+        end
+    end
+    f:close()
+    local partial = size and size > 16384
+    return (partial and file_stamp(p) or tostring(size)) .. ':' .. sample, partial
+end
+
 local function pack(parts)
     for i = 1, #parts do parts[i] = #parts[i] .. ':' .. parts[i] end
     return concat(parts)
 end
 
-local function signature(ctx)
-    local gd, common = ctx.git_dir, ctx.common_dir
-    if ctx.remote and not config.watch_remote_repo then
-        local k = ctx.key
-        return { identity = k, work = k, meta = k, fetch = k, refs = k }
+local function signature(repo, branch, upstream, full_ref)
+    if repo.remote and not config.watch_remote_repo then
+        return { identity = repo.key, work = '', meta = '', fetch = '', refs = '', config = '' }
     end
-    local root_dotgit = ctx.root and join(ctx.root, '.git')
-    local identity = pack({
-        root_dotgit and not paths_equal(root_dotgit, gd) and file_sample(root_dotgit, 512) or path_key(gd),
-        not paths_equal(common, gd) and file_sample(join(gd, 'commondir'), 256) or path_key(common),
-    })
-    -- a change here can alter the untracked set, so the throttled count is dropped
-    local work = pack({
-        file_sample(join(gd, 'index'), 64),
-        file_sample(join(gd, 'info', 'sparse-checkout'), 512),
-        file_sample(join(gd, 'info', 'exclude'), 512),
-        file_sample(join(common, 'config'), 1024),
-        file_sample(join(gd, 'config.worktree'), 512),
-    })
+    local gd, common = repo.git_dir, repo.common_dir
+    local uncertain = repo.config_overflow or full_ref == ''
+    local function stamp(p)
+        local value, partial = metadata_stamp(p)
+        uncertain = uncertain or partial
+        return value
+    end
+    local cfg = { stamp(join(common, 'config')), stamp(join(gd, 'config.worktree')) }
+    for _, name in ipairs(repo.config_files or {}) do cfg[#cfg + 1] = stamp(name) end
+    local config_stamp = pack(cfg)
+    local index = file_sample(repo.index, 64)
+    -- index.skipHash writes a zero trailer. There is no checksum to rely on.
+    if index:sub(-20) == string.rep('\0', 20) then index = stamp(repo.index) end
+    local work = pack({ index, stamp(join(gd, 'info', 'sparse-checkout')),
+        stamp(join(common, 'info', 'exclude')), repo.exclude_file and stamp(repo.exclude_file) or '-', config_stamp })
     local meta = pack({
-        os.isfile(join(gd, 'index.lock')) and '1' or '-',
+        os.isfile(repo.index .. '.lock') and '1' or '-',
         os.isfile(join(common, 'shallow')) and '1' or '-',
         file_sample(join(gd, 'HEAD'), 256),
         file_sample(join(gd, 'MERGE_HEAD'), 256),
         file_sample(join(gd, 'CHERRY_PICK_HEAD'), 256),
         file_sample(join(gd, 'REVERT_HEAD'), 256),
         file_sample(join(gd, 'BISECT_LOG'), 128),
+        os.isdir(join(gd, 'rebase-merge')) and '1' or '-',
         file_sample(join(gd, 'rebase-merge', 'msgnum'), 64),
         file_sample(join(gd, 'rebase-merge', 'end'), 64),
         file_stamp(join(gd, 'rebase-merge', 'interactive')),
+        os.isdir(join(gd, 'rebase-apply')) and '1' or '-',
         file_sample(join(gd, 'rebase-apply', 'next'), 64),
         file_sample(join(gd, 'rebase-apply', 'last'), 64),
         file_stamp(join(gd, 'rebase-apply', 'rebasing')),
         file_stamp(join(gd, 'rebase-apply', 'applying')),
-        file_sample(join(common, 'packed-refs'), 512),
+        stamp(join(common, 'packed-refs')),
         file_sample(join(common, 'logs', 'refs', 'stash'), 256),
-        file_sample(join(common, 'reftable', 'tables.list'), 512),
+        stamp(join(common, 'reftable', 'tables.list')),
+        repo.is_worktree and stamp(join(gd, 'reftable', 'tables.list')) or '-',
     })
-    local refs = { ctx.branch or '-', ctx.upstream or '-' }
-    if ctx.branch then
-        refs[#refs + 1] = file_sample(join(common, 'refs', 'heads', ctx.branch), 256)
+    local refs = { branch or '-', (full_ref and full_ref ~= '' and full_ref) or upstream or '-' }
+    if branch then refs[#refs + 1] = file_sample(join(common, 'refs', 'heads', branch), 256) end
+    if full_ref and full_ref ~= '' then refs[#refs + 1] = file_sample(join(common, full_ref), 256)
+    elseif upstream then
+        refs[#refs + 1] = file_sample(join(common, 'refs', 'remotes', upstream), 256)
+        refs[#refs + 1] = file_sample(join(common, 'refs', 'heads', upstream), 256)
     end
-    if ctx.upstream then
-        refs[#refs + 1] = file_sample(join(common, 'refs', 'remotes', ctx.upstream), 256)
-        refs[#refs + 1] = file_sample(join(common, 'refs', 'heads', ctx.upstream), 256)
-    end
-    return { identity = identity, work = work, meta = meta,
-        fetch = file_sample(join(common, 'FETCH_HEAD'), 512), refs = pack(refs) }
+    local root_git = join(repo.root, '.git')
+    return { identity = pack({ paths_equal(root_git, gd) and (os.isdir(root_git) and 'dir' or '-') or file_sample(root_git, 512),
+            repo.is_worktree and file_sample(join(gd, 'commondir'), 256) or '-' }),
+        config = config_stamp, work = work, meta = meta, refs = pack(refs), uncertain = uncertain,
+        fetch = file_stamp(join(gd, 'FETCH_HEAD')) }
 end
 
-local function same_signature(a, b, ignore_refs)
+local RECONCILE_INTERVAL = 30
+
+local function same_signature(a, b)
     return a.identity == b.identity and a.work == b.work and a.meta == b.meta and
-        a.fetch == b.fetch and (ignore_refs or a.refs == b.refs)
+        a.fetch == b.fetch and a.refs == b.refs
 end
 
--- what the signature depends on, from the cache or from a collected status
-local function repo_context(repo)
-    return { git_dir = repo.git_dir, common_dir = repo.common_dir, root = repo.root, key = repo.key,
-        remote = repo.remote, branch = repo.branch, upstream = repo.status.upstream }
+-- Git emits pairs of NUL-terminated origin and key/value fields. Bound both
+-- the memory retained for an individual value and the work per scheduler pass.
+local function read_config_pairs(f, accept, version)
+    local prefix, origin, started = '', nil, clock()
+    while version == state_version do
+        local chunk = f:read(16384)
+        if not chunk then return prefix == '' and origin == nil end
+        local pos = 1
+        while pos <= #chunk do
+            local stop = chunk:find('\0', pos, true)
+            if #prefix < 65536 then
+                prefix = prefix .. chunk:sub(pos, math.min((stop or #chunk + 1) - 1, pos + 65535 - #prefix))
+            end
+            if not stop then break end
+            if origin then accept(origin, prefix); origin = nil else origin = prefix end
+            prefix, pos = '', stop + 1
+        end
+        if #chunk == 16384 and clock() - started >= STATUS_SLICE_SECONDS then
+            maybe_yield()
+            started = clock()
+        end
+    end
 end
 
-local function info_context(info)
-    return { git_dir = info.git_dir, common_dir = info.common_dir, root = info.root, key = info.key,
-        remote = any_remote(info.git_dir, info.common_dir), branch = info.branch, upstream = info.upstream }
+local function load_config(repo)
+    local seen = { [path_key(join(repo.common_dir, 'config'))] = true,
+        [path_key(join(repo.git_dir, 'config.worktree'))] = true }
+    local files, sparse, tracks, overflow, excludes = {}, false, {}, false, nil
+    local origins = {}
+    local function track(name)
+        if origins[name] then return end
+        origins[name] = true
+        name = os.getfullpathname(name)
+        local key = path_key(name)
+        if name and not seen[key] and (config.enable_remote_repos or not any_remote(name)) then
+            seen[key] = true
+            if #files < 12 then files[#files + 1] = name else overflow = true end
+        end
+    end
+    local function accept(origin, entry)
+        local file = origin:match('^file:(.+)')
+        if file then track(file) end
+        local key, value = entry:match('^([^\n]+)\n(.*)$')
+        key = key or entry
+        local tracked_branch = key:match('^branch%.(.+)%.merge$')
+        if tracked_branch then tracks[tracked_branch] = true end
+        key = key:lower()
+        if key == 'core.sparsecheckout' then
+            value = value and value:lower()
+            sparse = value == nil or value == 'true' or value == 'yes' or value == 'on' or
+                (tonumber(value) or 0) ~= 0
+        elseif key == 'core.excludesfile' then excludes = value
+        elseif file and value and (key == 'include.path' or key:match('^includeif%..+%.path$')) then
+            if value:match('^~[/\\]') then
+                local home = getenv('HOME') or getenv('USERPROFILE')
+                if home then track(join(home, value:sub(3))) end
+            elseif value:match('^%a:') or value:match('^[/\\]') then track(value)
+            else track(join(path.getdirectory(os.getfullpathname(file)), value)) end
+        end
+    end
+    local version = state_version
+    if not read_git('config --includes --show-origin --null --list', 'rb', function (f)
+        return read_config_pairs(f, accept, version)
+    end) then return nil end
+    table.sort(files)
+    if excludes and (excludes:match('^~') or excludes:match('^%%%(')) then
+        excludes = trim(git_output('config --path --get core.excludesFile'))
+    end
+    if not excludes then
+        local home = getenv('HOME') or getenv('USERPROFILE')
+        local base = getenv('XDG_CONFIG_HOME') or (home and join(home, '.config'))
+        excludes = base and join(base, 'git', 'ignore')
+    elseif excludes ~= '' and not excludes:match('^%a:') and not excludes:match('^[/\\\\]') then
+        excludes = join(repo.root, excludes)
+    end
+    if excludes == '' or (not config.enable_remote_repos and any_remote(excludes)) then excludes = nil end
+    return files, sparse, tracks, overflow, excludes
 end
 
--- ===== async status collection =====
---
 -- Clink's scheduler resumes coroutines from a live pairs() traversal of its
 -- private registry, and coroutine.create registers into that same table, so
 -- creating a coroutine from inside a scheduled coroutine mutates the table
@@ -913,16 +1034,17 @@ end
 -- stack via clink.refilterprompt), and code that runs inside a coroutine
 -- communicates through flags instead of creating coroutines.
 --
--- All status work runs in one perpetual worker coroutine marked
+-- The current repository has a persistent worker coroutine marked
 -- runcoroutineuntilcomplete, so unlike clink.promptcoroutine a slow
 -- collection survives Enter: on a slow repo the status lands on a later
 -- prompt instead of being canceled and restarted by every command.  Requests
 -- from any context only set a flag and zero the worker's resume interval (a
 -- plain field write inside Clink, safe even from coroutine context); the
--- worker collects sequentially, never more than one git process, coalescing
--- any number of mutations into one newest-state refresh.  The result is
+-- worker coalesces mutations in the same repo. During navigation one obsolete
+-- worker may drain alongside it. The result is
 -- applied only when the state version it started with is still current.
 local worker = nil               -- perpetual collector coroutine, nil until needed
+local worker_started, draining_worker, draining_job
 local worker_kept = false        -- registered untilcomplete, so it survives edit-session ends
 local inflight = nil             -- { repo, version, before } while a collection runs
 local refresh_pending = false    -- newest state still needs a collection
@@ -1009,37 +1131,158 @@ local function check_fsmonitor_hint(repo, duration)
     end
 end
 
--- Transactional snapshot: the signature is taken before and after git runs,
--- and the result is rejected when its inputs changed meanwhile.  An identity
--- change consumes one attempt, an unstable repository another; nothing is
--- committed unless a final signature still describes the collected status.
+-- After a failed discovery, Git's exit 128 covers both an ordinary outside
+-- directory and errors such as an unreadable repository config. Check for a
+-- repository marker only on this error path, yielding between short slices.
+local function outside_worktree(cwd, code, output, repo, version)
+    if code ~= 128 then return false end
+    if output and output:match('^false\n') then return true end
+    if getenv('GIT_DIR') or #cwd >= 260 then return false end
+    if repo.git_dir and os.isdir(repo.git_dir) then return false end
+    local started = clock()
+    while cwd and cwd ~= '' do
+        local marker = join(cwd, '.git')
+        if os.isdir(marker) or os.isfile(marker) then return false end
+        local parent = path.getdirectory(cwd)
+        if parent == cwd then break end
+        cwd = parent
+        if clock() - started >= STATUS_SLICE_SECONDS then
+            maybe_yield()
+            if version ~= state_version then return false end
+            started = clock()
+        end
+    end
+    return true
+end
+
+-- Bind the job to the worktree Git sees from this coroutine's cwd. This
+-- includes linked worktrees, gitfiles, junctions and environment overrides.
+local function discover_repo(job, cwd)
+    local out, code, partial = git_output('rev-parse --path-format=absolute --is-inside-work-tree --absolute-git-dir' ..
+        ' --git-common-dir --show-toplevel --git-path index --show-superproject-working-tree')
+    if job.repo ~= cache.repo or job.version ~= state_version then return end
+    if not out then
+        return nil, outside_worktree(cwd, code, partial, job.repo, job.version)
+    end
+    local gd, common, root, index, parent = out:match('^%a+\n([^\n]+)\n([^\n]+)\n([^\n]+)\n([^\n]+)\n(.-)%s*$')
+    if not gd then return nil, out:match('^false\n') ~= nil end
+    gd, common, root, index = path.normalise(gd), path.normalise(common), path.normalise(root), path.normalise(index)
+    local remote = any_remote(cwd, gd, common, root, index)
+    if remote and not config.enable_remote_repos then return nil, 'remote' end
+    local key = repo_key(gd, common, root, index)
+    local previous, repo = cache.previous, job.repo
+    if previous and previous.key == key then repo = previous
+    elseif repo.key ~= key then repo = new_repo(gd, common, root, index, parent ~= '') end
+    if previous and previous.key ~= key then
+        -- A rapid A/B switch still needs fresh counts, but Git's parsed
+        -- config and ref mapping can be reused after signature validation.
+        local other = cache.other
+        if other and other.key == key then
+            repo.config_files, repo.config_overflow = other.config_files, other.config_overflow
+            repo.config_env, repo.config_stamp = other.config_env, other.config_stamp
+            repo.sparse, repo.tracks, repo.exclude_file = other.sparse, other.tracks, other.exclude_file
+            repo.ref_branch, repo.ref = other.ref_branch, other.ref
+            repo.reconcile_at = other.reconcile_at
+        end
+        cache.other = previous
+    end
+    repo.is_submodule, repo.remote = parent ~= '', remote
+    repo.discover, repo.identity_stale = nil, false
+    cache.previous, cache.repo, job.repo = nil, repo, repo
+    if not repo.branch then
+        local branch = git.getbranch(gd, true)
+        repo.branch = branch ~= '.invalid' and branch or nil
+    end
+    return repo, false, previous == repo
+end
+
+-- Accept porcelain, action and markers only if both metadata observations
+-- describe the same snapshot. Retry config, ref and status changes in place.
 local function collect_stable(job)
     local repo, version = job.repo, job.version
     local started = clock()
-    local ctx = repo_context(repo)
-    -- Clink gives every coroutine its own working directory and restores it
-    -- on each resume.  Left alone, this perpetual worker would keep running
-    -- git in the folder where it was created and report that repository for
-    -- every other one, so it follows the prompt before each collection.
-    local response = { cwd = cache.cwd }
-    if not os.chdir(response.cwd) then return response end
-    for _ = 1, 3 do
-        local before = signature(ctx)
-        job.before = before
-        local info, observed = collect_status(repo.status)
-        response.info, response.observed = info, observed
-        if not info then break end
-        local next_ctx = info_context(info)
-        local after = signature(next_ctx)
-        -- a changed branch or upstream makes the ref fingerprints incomparable
-        local same_keys = next_ctx.branch == ctx.branch and next_ctx.upstream == ctx.upstream
-        if info.key == ctx.key and same_signature(before, after, not same_keys) then
-            response.baseline = after
-            break
+    local response = {}
+    local cwd = cache.cwd
+    if not os.chdir(cwd) then return response end
+    if repo.discover or repo.identity_stale then
+        local reused
+        repo, response.outside, reused = discover_repo(job, cwd)
+        if not repo then return response end
+        local st = repo.status
+        if reused and last_input_neutral and st.at and not st.failed and not st.unavailable and
+            clock() - st.at < config.blank_input_reuse_age and st.baseline and
+            same_signature(st.baseline, signature(repo, repo.branch, st.upstream, st.full_ref)) then
+            response.reused = true
+            return response
         end
-        response.info = nil
-        ctx = next_ctx
-        if version ~= state_version or repo ~= cache.repo then break end
+    end
+    local st = repo.status
+    local branch, upstream = repo.branch, st.upstream
+    local full_ref = repo.ref_branch == branch and repo.ref or nil
+    local config_env = concat({getenv('GIT_CONFIG_GLOBAL') or '', getenv('GIT_CONFIG_SYSTEM') or '',
+        getenv('GIT_CONFIG_NOSYSTEM') or '', getenv('HOME') or '', getenv('XDG_CONFIG_HOME') or '',
+        getenv('GIT_CONFIG_PARAMETERS') or ''}, '\0')
+    if config_env ~= repo.config_env or getenv('GIT_CONFIG_COUNT') then
+        repo.config_env, repo.config_stamp, st.untracked_at = config_env, nil, nil
+    end
+    for _ = 1, 7 do
+        if version ~= state_version or job.repo ~= cache.repo then return response end
+        local before = signature(repo, branch, upstream, full_ref)
+        if before.uncertain and clock() >= (repo.reconcile_at or 0) then
+            repo.reconcile_at = clock() + RECONCILE_INTERVAL
+            repo.config_stamp, st.untracked_at = nil, nil
+        end
+        job.before = before
+        if st.baseline and before.work ~= st.baseline.work then st.untracked_at = nil end
+        if before.config ~= repo.config_stamp then
+            local files, sparse, tracks, overflow, excludes = load_config(repo)
+            if not files or version ~= state_version or job.repo ~= cache.repo then return response end
+            -- If Git introduced another config origin, sample it before reading
+            -- config again. Never bless an edit made while Git was reading it.
+            local same_files = concat(files, '\0') == concat(repo.config_files or {}, '\0')
+            repo.config_files, repo.config_overflow = files, overflow
+            if same_files and signature(repo, branch, upstream, full_ref).config == before.config then
+                repo.config_stamp, repo.sparse, repo.tracks = before.config, sparse, tracks
+                repo.exclude_file = excludes
+                repo.ref_branch, repo.ref, full_ref = nil, nil, nil
+            end
+        elseif branch and repo.tracks[branch] and repo.ref_branch ~= branch then
+            local ref = trim(git_output('rev-parse --symbolic-full-name --verify @{upstream}')) or ''
+            if version ~= state_version or job.repo ~= cache.repo then return response end
+            repo.ref, full_ref, repo.ref_branch = ref, ref, branch
+        else
+            -- Returning to the same heavy repo while its old child drains
+            -- must not launch a second copy. This wait can be superseded at
+            -- any prompt boundary without waiting for the child.
+            while draining_job and draining_job ~= job and draining_job.repo.key == repo.key and
+                coroutine.status(draining_worker) ~= 'dead' do
+                clink.setcoroutineinterval(coroutine.running(), 0.03)
+                coroutine.yield()
+                clink.setcoroutineinterval(coroutine.running(), 0)
+                if version ~= state_version or job.repo ~= cache.repo then return response end
+            end
+            local info = collect_status(st, repo)
+            if not info or version ~= state_version or job.repo ~= cache.repo then return response end
+            if info.branch ~= branch or (info.upstream ~= upstream and not (full_ref and full_ref ~= '')) then
+                branch, upstream = info.branch, info.upstream
+                repo.ref_branch, repo.ref, full_ref = nil, nil, nil
+            else
+                info.common_dir, info.index, info.sparse = repo.common_dir, repo.index, repo.sparse
+                info.is_worktree, info.is_submodule = repo.is_worktree, repo.is_submodule
+                refresh_action(info)
+                refresh_state(info)
+                local after = signature(repo, branch, info.upstream, full_ref)
+                if same_signature(before, after) then
+                    response.info, response.baseline, response.full_ref = info, after, full_ref
+                    break
+                end
+                if before.identity ~= after.identity then
+                    repo.identity_stale = true
+                    return response
+                end
+                if before.work ~= after.work then st.untracked_at = nil end
+            end
+        end
     end
     -- duration is always measured since it drives the fsmonitor hint;
     -- config.profile only controls displaying it in the prompt
@@ -1050,37 +1293,28 @@ end
 
 local function apply_status(repo, response)
     local info = response.info
-    if not info then
-        -- keep the old render but leave it marked stale: it was NOT refreshed
-        repo.status.failed = true
-        local observed = response.observed
-        if observed == false or (observed and not paths_equal(observed, repo.git_dir)) then
-            repo.identity_stale = true
-            repo.status.baseline = nil
-        end
+    if response.outside then
+        local marker = join(repo.root or cache.cwd, '.git')
+        if response.outside == true and not marker_exists(marker) then cache.missing_marker = marker end
+        cache.repo, cache.previous, cache.checked_at = nil, nil, clock()
         return false
     end
-    if info.key ~= repo.key then
-        -- the repository under this cwd was replaced, e.g. .git recreated
-        if not paths_equal(cache.cwd, response.cwd) or
-            (not config.enable_remote_repos and any_remote(info.git_dir, info.common_dir)) then
-            repo.identity_stale = true
-            return false
-        end
-        repo = new_repo(info.git_dir, info.common_dir, info.workspace_dir, info.root)
-        repo.remote = any_remote(response.cwd, info.git_dir, info.common_dir)
-        cache.repo = repo
-        refresh_action(repo)
-        refresh_state(repo)
+    if response.reused then return true end
+    if not info then
+        repo.status.failed = true
+        return false
     end
+    refresh_fetch_age(repo, true)
     local status = repo.status
     status.failed, status.unavailable, repo.identity_stale = false, nil, false
+    repo.action, repo.action_step, repo.action_total = info.action, info.action_step, info.action_total
+    repo.state_prompt = info.state_prompt
     repo.branch = info.branch or repo.branch
     status.dirty_branch, status.dirty_dir = info.dirty_branch, info.dirty_dir
     status.text = render_status(info)
     status.at = response.finished_at
     status.upstream, status.upstream_prompt = info.upstream, upstream_prompt(info.upstream, info.branch)
-    status.baseline = response.baseline
+    status.baseline, status.full_ref = response.baseline, response.full_ref
     repo.stash_prompt = info.stash_count > 0 and
         (config.color.clean .. config.status_format.stashed:format(info.stash_count) .. config.color.reset) or ''
     if info.untracked_refreshed then
@@ -1096,8 +1330,10 @@ end
 local function run_collection()
     local repo, version = cache.repo, state_version
     inflight = { repo = repo, version = version, before = nil }
-    local ok, response = pcall(collect_stable, inflight)
-    inflight = nil
+    local job = inflight
+    local ok, response = pcall(collect_stable, job)
+    repo = job.repo
+    if inflight == job then inflight = nil end
     if version ~= state_version or repo ~= cache.repo or repo.status.unavailable then
         -- Superseded mid-collection: the result describes a state that no
         -- longer exists, and the follow-up collection owns the next refilter.
@@ -1111,7 +1347,7 @@ local function run_collection()
         report_error(applied or response)
     end
     refilter()
-    if ok and applied then
+    if ok and applied and response and response.duration then
         -- may yield for one async config read, so it runs after the redraw
         local hint_ok, err = pcall(check_fsmonitor_hint, repo, response.duration)
         if not hint_ok then report_error(err) end
@@ -1120,7 +1356,7 @@ end
 
 local function worker_loop()
     local self = coroutine.running()
-    while true do
+    while self == worker do
         if refresh_pending then
             refresh_pending = false
             if cache.repo and async_enabled() then
@@ -1140,11 +1376,26 @@ end
 
 local function ensure_worker()
     if not on_main_thread() then return end
-    if worker and worker_kept and coroutine.status(worker) ~= 'dead' then return end
+    if worker and worker_kept and coroutine.status(worker) ~= 'dead' then
+        -- At most one obsolete child drains while the current worktree starts.
+        -- Never create a coroutine during a scheduler traversal.
+        if draining_worker and coroutine.status(draining_worker) == 'dead' then
+            draining_worker, draining_job = nil, nil
+        end
+        if inflight and inflight.repo ~= cache.repo and not draining_worker then
+            draining_worker, draining_job = worker, inflight
+        elseif not inflight and clink.version_encoded and clink.version_encoded < 10070017 and
+            clock() - worker_started > 20 then
+            clink.setcoroutineinterval(worker, 0)
+        else
+            return
+        end
+    end
     -- A worker that could not be registered untilcomplete was canceled by
     -- clink at the last edit-session end; either way it is orphaned, so
     -- replace it.
     inflight = nil
+    worker_started = clock()
     worker = coroutine.create(worker_loop)
     worker_kept = pcall(clink.runcoroutineuntilcomplete, worker)
     clink.setcoroutinename(worker, 'snapline status')
@@ -1157,15 +1408,27 @@ end
 -- so repository identity changes mid-session need no watcher restart.
 local function watcher_probe()
     local repo = cache.repo
-    if not repo then return end
+    if not repo then
+        if marker_exists(cache.missing_marker) then
+            cache.missing_marker = nil
+            state_version = state_version + 1
+            cache.repo = new_repo()
+            cache.repo.discover = true
+            request_refresh()
+        end
+        return
+    end
+    if repo.discover or not repo.git_dir then return end
     local status = repo.status
-    local sig = signature(repo_context(repo))
+    local sig = signature(repo, repo.branch, status.upstream, status.full_ref)
     local base = status.baseline
     if not base then
         status.baseline = sig
         return
     end
-    if same_signature(sig, base) then return end
+    if same_signature(sig, base) then
+        if not (sig.uncertain and clock() >= (repo.reconcile_at or 0) and not collecting(repo)) then return end
+    end
     status.baseline = sig
     -- The first probe of a session usually sees what the command just run
     -- changed, while the refresh requested for that command is already
@@ -1191,8 +1454,8 @@ end
 -- second loop is not throttled.
 local function start_watcher()
     local repo = cache.repo
-    if watcher or not config.watch_repo or not repo or
-        (repo.remote and not config.watch_remote_repo) or not on_main_thread() then
+    if watcher or not config.watch_repo or (not repo and not cache.missing_marker) or
+        (repo and repo.remote and not config.watch_remote_repo) or not on_main_thread() then
         return
     end
     local co
@@ -1221,8 +1484,8 @@ local NEUTRAL_CMDS = {
 -- read-only git subcommands; fetch/pull/push are excluded on purpose since
 -- they move ahead/behind, and branch/tag/remote/config since they can mutate
 local NEUTRAL_GIT_SUBS = {
-    log = true, diff = true, show = true, blame = true, shortlog = true,
-    describe = true, status = true, reflog = true, grep = true, help = true,
+    log = true, show = true, blame = true, shortlog = true,
+    describe = true, status = true, grep = true, help = true,
     version = true, ['ls-files'] = true, ['ls-tree'] = true,
     ['ls-remote'] = true, ['rev-parse'] = true, ['rev-list'] = true,
     ['cat-file'] = true, ['count-objects'] = true,
@@ -1235,7 +1498,16 @@ local function is_status_neutral_input(line)
     -- redirection creates files, & ^ | chain or escape into arbitrary
     -- commands, % expands env vars into anything, quotes and newlines make
     -- parsing ambiguous: bail out on all of them, a refresh is never wrong
-    if line:find('[<>|&^%%"\r\n]') then
+    -- A literal quoted cd/pushd is common on Windows. The next prompt still
+    -- verifies the effective worktree before it can reuse any counts.
+    if not line:find('[<>|&^%%!\r\n]') then
+        local command, args = line:match('^%s*(%a+)%s+(.+)%s*$')
+        command = command and command:lower()
+        if (command == 'cd' or command == 'chdir' or command == 'pushd') and
+            (args:match('^"[^"]+"%s*$') or args:match('^/[dD]%s+"[^"]+"%s*$')) and
+            not os.getalias(command) then return true end
+    end
+    if line:find('[<>|&^%%!"\r\n]') then
         return false
     end
     local first, rest = line:match('^%s*(%S+)%s*(.-)%s*$')
@@ -1274,6 +1546,8 @@ end
 local function record_input(line)
     last_input_neutral = not line:find('%S') or is_status_neutral_input(line)
     if last_input_neutral then return end
+    -- A command in an unconfirmed cwd can still write into the last worktree.
+    cache.previous = nil
     state_version = state_version + 1
     local repo = cache.repo
     if repo then
@@ -1306,7 +1580,7 @@ local function git_left_prompt(repo)
     local color, parts = config.color, {}
     if repo.branch then
         local branch_color = color.reset
-        if repo.status.dirty_branch ~= nil then
+        if not repo.status.failed and repo.status.dirty_branch ~= nil then
             branch_color = repo.status.dirty_branch and color.dirty or color.clean
         end
         parts[#parts + 1] = branch_color .. config.branch_symbol .. repo.branch .. color.reset
@@ -1365,7 +1639,7 @@ function pf:filter()
     local color = config.color
     local dir_color = color.reset
     local dirty_dir = repo and repo.status.dirty_dir
-    if dirty_dir ~= nil then
+    if dirty_dir ~= nil and not repo.status.failed then
         dir_color = dirty_dir and color.dirty or color.clean
     end
 
@@ -1437,8 +1711,11 @@ function pf:rightfilter()
     -- in a repo the status render must not be an empty string or the right
     -- prompt doesn't get redrawn after async! - with no glyphs still emit colors
     local git_text, git_zero_width = '', false
-    if status and status.unavailable then
+    if status and status.unavailable and repo.git_dir then
         git_text = color.took .. status.unavailable .. color.reset
+    elseif status and status.failed then
+        git_text = color.took .. config.status_format.failed ..
+            (status.text and status.text ~= '' and (' ' .. status.text) or '') .. color.reset
     elseif status and status.text then
         local sgr = color.clean
         if config.dim_stale_status and status_stale then
@@ -1448,7 +1725,7 @@ function pf:rightfilter()
         end
         git_text = sgr .. status.text .. color.reset
         git_zero_width = status.text == ''
-    elseif repo and status_stale then
+    elseif repo and repo.git_dir and status_stale then
         -- first status for this repo is still collecting
         git_text = color.took .. config.status_format.pending .. color.reset
     end
@@ -1595,6 +1872,7 @@ local function run_legend()
         { 'stashed',        sample(fmt.stashed),        'ab unknown', fmt.ab_unknown },
         { 'fetch age',      sample(fmt.fetch_age, 'Nd'), 'collecting', fmt.pending },
         { 'entry limit',    sample(fmt.truncated),       'async off',  fmt.async_off },
+        { 'Git failed',     fmt.failed },
     })
     print_rows('action', col.state, {
         { 'int rebase',     act.rebase_i,       'rebase merge', act.rebase_m },
@@ -1656,7 +1934,7 @@ clink.onbeginedit(function ()
         notes = {}
     end
     refresh_runtime_cache()
-    if cache.repo then
+    if cache.repo and cache.repo.git_dir then
         refresh_fetch_age(cache.repo, false)
     end
 end)

@@ -174,7 +174,13 @@ local function make_git_stub()
         getaction = function () return G.action, G.action_step, G.action_total end,
         makecommand = function (cmd) return 'git --no-optional-locks ' .. cmd .. ' 2>nul' end,
         getremote = function () return 'origin' end,
-        isgitdir = function () return G.gitdir ~= nil end,
+        isgitdir = function (dir)
+            if G.repos then
+                local r = G.repos[dir]
+                return r and r.gitdir
+            end
+            if dir == (G.root or 'C:\\work\\proj') then return G.gitdir end
+        end,
         getsystemname = function () return 'git' end,
         hasstash = function () return false end,
         getstashcount = function () return 0 end,
@@ -185,11 +191,12 @@ local function make_git_stub()
 end
 
 io.popenyield = function (cmd)
-    P.calls = P.calls + 1
-    P.lastcmd = cmd
-    P.lastcwd = CWD.path  -- a child process inherits the cwd in effect at spawn
     local out = ''
+    P.spawns = P.spawns + 1
+    if cmd:find('config --includes', 1, true) then P.config_reads = P.config_reads + 1 end
     if cmd:find('status --porcelain', 1, true) then
+        P.calls = P.calls + 1
+        P.lastcmd, P.lastcwd = cmd, CWD.path
         local lines = {}
         local repo = G.repos and repo_at(CWD.path)
         for line in (repo and repo.porcelain or P.porcelain):gmatch('[^\r\n]+') do
@@ -201,17 +208,36 @@ io.popenyield = function (cmd)
             lines[#lines + 1] = '# stash ' .. P.stash_count
         end
         out = table.concat(lines, '\n')
+    elseif cmd:find('rev-parse --path-format', 1, true) then
+        local gd, workspace, root = git.getgitdir()
+        if not gd then return { read = function () return '' end }, function () return nil, 'exit', 128 end end
+        local common = git.getcommondir() or gd
+        root = G.root or (not G.repos and 'C:\\work\\proj') or root
+        out = table.concat({'true', gd, common, root, gd .. '\\index'}, '\n') .. '\n'
+        if gd == common and workspace ~= gd then out = out .. 'C:\\super\n' end
+    elseif cmd:find('rev-parse --symbolic', 1, true) then
+        out = 'refs/remotes/origin/main\n'
+    elseif cmd:find('config --includes', 1, true) then
+        out = P.config_output or 'command line:\0branch.main.merge\nrefs/heads/main\0'
+        if P.sparse then out = out .. 'command line:\0core.sparsecheckout\ntrue\0' end
     elseif cmd:find('config --get', 1, true) then
+        P.lastcmd, P.lastcwd = cmd, CWD.path
         out = P.config_value or ''
     end
     local yielded = false
     local pos = 1
     local file = {
         read = function (_, mode)
-            if P.raise then error('simulated popen read failure') end
-            if P.slow and not yielded then
+            if P.raise and cmd:find('status --porcelain', 1, true) then error('simulated popen read failure') end
+            if P.slow and not yielded and cmd:find('status --porcelain', 1, true) then
                 yielded = true
                 coroutine.yield()
+            end
+            if type(mode) == 'number' then
+                if pos > #out then return nil end
+                local chunk = out:sub(pos, pos + mode - 1)
+                pos = pos + #chunk
+                return chunk
             end
             if mode == '*l' then
                 if pos > #out then return nil end
@@ -237,7 +263,7 @@ io.popenyield = function (cmd)
             P.close_hook = nil
             hook()
         end
-        return not P.fail
+        return not (P.fail and cmd:find('status --porcelain', 1, true))
     end
 end
 
@@ -324,9 +350,10 @@ local function load_snapline(overrides)
     G.action_step, G.action_total = nil, nil
     G.branch_git_dir, G.branch_fast = nil, nil
     G.gitdir_calls = 0
-    P.calls, P.lastcmd, P.porcelain = 0, '', ''
+    P.config_reads = 0
+    P.calls, P.spawns, P.lastcmd, P.porcelain, P.config_output = 0, 0, '', '', nil
     P.fail, P.slow, P.raise, P.stash_count = false, false, false, 2
-    P.config_value, P.errorlevel, P.aliases, P.env = '', 0, {}, {}
+    P.config_value, P.errorlevel, P.aliases, P.env, P.sparse = '', 0, {}, {}, false
     P.async, P.remote, P.remote_path, P.clock_step = true, false, nil, 0
     P.registration_fail, P.close_hook = false, nil
     P.chdir_fail, P.lastcwd = false, nil
@@ -392,7 +419,7 @@ local right = H.pf:rightfilter()
 check(left ~= nil, 'empty getclinkprompt value keeps snapline active')
 check(plain(left):find('proj > ', 1, true) ~= nil, 'non-repo left prompt shows dir and marker')
 check(plain(right):match('%d%d:%d%d:%d%d') ~= nil, 'right prompt shows clock')
-check(P.calls == 0, 'no git spawned outside a repo')
+check(P.spawns == 0, 'outside discovery starts no subprocess on the input thread')
 
 -- Last-command duration is content-width, not padded to a fixed field.
 endedit('echo duration')
@@ -410,7 +437,11 @@ check(right:match('^0ms %d%d:%d%d:%d%d$') ~= nil,
 
 -- T2 first status in a repo
 G.gitdir, G.branch = REPO_GD, 'main'
-G.action, G.action_step, G.action_total = 'rebase-i', 3, 12
+local progress_dir = REPO_GD .. '\\rebase-merge'
+os.mkdir(progress_dir)
+write_fixture(progress_dir .. '\\interactive', '')
+write_fixture(progress_dir .. '\\msgnum', '3\n')
+write_fixture(progress_dir .. '\\end', '12\n')
 P.porcelain = PORC_DIRTY
 endedit('git checkout main')
 beginedit()
@@ -593,6 +624,11 @@ check(plain(right):find('⇡?', 1, true) == nil and plain(right):find('≡', 1, 
     'status cleared outside repo')
 check(P.calls == c10, 'no spawn outside repo')
 
+os.remove(progress_dir .. '\\msgnum')
+os.remove(progress_dir .. '\\end')
+os.remove(progress_dir .. '\\interactive')
+os.rmdir(progress_dir)
+
 -- T11 repo watcher: external change refreshes without Enter
 CWD.path = 'C:\\work\\proj'
 G.gitdir, G.branch = REPO_GD, 'main'
@@ -663,7 +699,7 @@ fh = io.open(REPO_GD .. '\\rebase-merge\\msgnum', 'wb')
 fh:write('1\n'); fh:close()
 fh = io.open(REPO_GD .. '\\rebase-merge\\end', 'wb')
 fh:write('3\n'); fh:close()
-G.action, G.action_step, G.action_total = 'rebase-i', 1, 3
+write_fixture(progress_dir .. '\\interactive', '')
 local action_calls = P.calls
 tick()
 check(plain(H.pf:filter()):find('Ri1/3', 1, true) ~= nil,
@@ -840,6 +876,7 @@ write_fixture(REPO_GD .. '\\info\\sparse-checkout', '/*\n')
 load_snapline(nil)
 G.gitdir, G.branch, G.root = REPO_GD, 'main', 'C:\\work\\proj'
 P.porcelain = PORC_DIRTY
+P.sparse = true
 P.env.VIRTUAL_ENV = 'C:\\envs\\demo'
 endedit('git checkout main')
 NOW = NOW + 0.007
@@ -894,7 +931,9 @@ G.gitdir, G.branch = REPO_GD, 'main'
 G.commondir = REPO_GD .. '\\common'
 G.workspace_dir = 'C:\\work\\linked\\.git'
 CWD.path = 'C:\\work\\linked'
-beginedit()
+G.root = CWD.path
+P.porcelain = PORC_CLEAN
+beginedit(); H.pf:filter(); tick()
 check(plain(H.pf:filter()):find(' wt ', 1, true) ~= nil,
     'linked worktree marker derives from git/common directory identity')
 
@@ -902,8 +941,9 @@ load_snapline(nil)
 G.gitdir, G.branch = REPO_GD, 'main'
 G.workspace_dir = 'C:\\work\\super\\.git'
 G.root = 'C:\\work\\super\\sub'
+P.porcelain = PORC_CLEAN
 CWD.path = G.root
-beginedit()
+beginedit(); H.pf:filter(); tick()
 check(plain(H.pf:filter()):find(' sub ', 1, true) ~= nil,
     'submodule marker derives from git workspace identity')
 
@@ -1087,13 +1127,13 @@ load_snapline({ watch_repo = false })
 G.gitdir, G.branch = REPO_GD, 'main'
 P.porcelain = PORC_STAGED
 beginedit(); H.pf:filter(); tick(); H.pf:filter()
-local real_getcommondir = git.getcommondir
-git.getcommondir = function () error('simulated internal failure') end
+local real_popen = io.popenyield
+io.popenyield = function () error('simulated internal failure') end
 local error_printed = #H.printed
 endedit('git add boom'); beginedit(); H.pf:filter(); tick(); H.pf:filter()
 check(color_at(H.pf:rightfilter(), '+1') == DIM_SGR and #H.printed == error_printed,
     'internal error leaves the status dimmed and prints nothing mid-edit')
-git.getcommondir = real_getcommondir
+io.popenyield = real_popen
 endedit(''); beginedit()
 local error_text = table.concat(H.printed, '\n', error_printed + 1)
 check(error_text:find('simulated internal failure', 1, true) ~= nil,
@@ -1199,7 +1239,7 @@ check(not has(settled(), '⇣') and P.lastcwd == TWO,
     'the next repository is collected after the stale in-flight result is dropped')
 
 -- cd to a subfolder of the same repository while its collection is running:
--- status is repo-wide, so the one running collection still applies
+-- a neutral directory change still has to confirm ownership of the new cwd
 load_two_repos(nil)
 beginedit(); H.pf:filter(); settled()
 P.slow = true
@@ -1207,8 +1247,8 @@ local sub_calls = P.calls
 enter('git fetch', ONE)
 tick()
 enter('cd sub', ONE .. '\\sub')
-check(has(settled(), '⇣1') and P.calls == sub_calls + 1,
-    'cd inside a repository keeps the collection that is already running')
+check(has(settled(), '⇣1') and P.calls == sub_calls + 2,
+    'cd during a mutation revalidates ownership and collects the confirmed worktree')
 P.slow = false
 enter('git fetch')
 check(has(settled(), '⇣1') and P.lastcwd == ONE .. '\\sub',
@@ -1223,8 +1263,8 @@ local stuck_calls = P.calls
 enter('cd ..\\two', TWO)
 right = settled()
 check(P.calls == stuck_calls, 'no git runs when the worker cannot enter the prompt folder')
-check(not has(right, '⇣') and has(right, '…') and color_at(H.pf:rightfilter(), '…') == DIM_SGR,
-    'unreachable folder leaves the status pending instead of adopting another repository')
+check(not has(right, '⇣') and has(right, 'git?') and color_at(H.pf:rightfilter(), 'git?') == DIM_SGR,
+    'unreachable folder visibly fails instead of adopting another repository')
 P.chdir_fail = false
 enter('')
 right = settled()
@@ -1240,6 +1280,152 @@ enter('cd ..\\two', TWO)
 settled()
 check(has(P.lastcmd, 'config --get core.fsmonitor') and P.lastcwd == TWO,
     'fsmonitor config is read from the current repository')
+
+-- =====================================================================
+print('===== suite 10: live review regressions =====')
+do
+    os.remove(progress_dir .. '\\interactive')
+    os.remove(progress_dir .. '\\msgnum')
+    os.remove(progress_dir .. '\\end')
+    os.rmdir(progress_dir)
+    load_two_repos({watch_repo = false})
+    local tracking = REPO_GD .. '\\refs\\remotes\\origin\\main'
+    write_fixture(tracking, 'behind\n')
+    P.close_hook = function ()
+        write_fixture(tracking, 'synced\n')
+        G.repos[ONE].porcelain = PORC_CLEAN
+    end
+    beginedit(); H.pf:filter()
+    right = settled()
+    check(P.calls == 2 and not has(right, '⇣') and not has(right, 'git?'),
+        'first upstream snapshot rejects a ref move before the status process closes')
+
+    P.close_hook = function ()
+        write_fixture(REPO_GD .. '\\index.lock', '')
+        write_fixture(REPO_GD .. '\\MERGE_HEAD', 'abc\n')
+    end
+    enter('git merge companion')
+    settled()
+    left = plain(H.pf:filter())
+    check(has(left, 'LOCK') and has(left, '󰽜'),
+        'accepted retry publishes both new operation markers with the counts')
+    os.remove(REPO_GD .. '\\index.lock')
+    os.remove(REPO_GD .. '\\MERGE_HEAD')
+
+    G.repos[ONE].porcelain = PORC_CLEAN .. '\n2 .R N... 100644 100644 100644 aaa bbb R100 new\told'
+    enter('git add -N new')
+    check(has(settled(), '»1'), 'worktree-side intent-to-add rename uses the rename count')
+
+    P.fail = true
+    enter('git status --output=log')
+    right = settled()
+    check(has(right, 'git?') and color_at(H.pf:filter(), 'main') ~= CLEAN_SGR,
+        'nonzero Git exit exposes uncertainty even after a previously good result')
+    P.fail = false
+    G.repos[ONE].porcelain = ''
+    enter('set INDEX=bad')
+    check(has(settled(), 'git?'), 'empty successful output cannot be accepted as a clean snapshot')
+    G.repos[ONE].porcelain = PORC_CLEAN
+    enter('')
+    check(not has(settled(), 'git?'), 'a successful retry clears the failure marker')
+
+    local calls = P.calls
+    G.repos[ONE].porcelain = PORC_CLEAN .. '\n? helper.log'
+    enter('git diff')
+    check(has(settled(), '??1') and P.calls == calls + 1,
+        'plain git diff refreshes files created by a configured external helper')
+
+    -- Git confirms that this quoted path belongs to the same worktree; a
+    -- second status process would only repeat the accepted scan.
+    calls = P.calls
+    enter('cd "folder with spaces"', ONE .. '\\folder with spaces')
+    check(has(settled(), '??1') and P.calls == calls, 'quoted same-worktree navigation reuses fresh counts')
+
+    enter('cd ..\\two', TWO); settled()
+    local config_reads = P.config_reads
+    G.repos[ONE].porcelain = PORC_STAGED
+    enter('cd ..\\one', ONE)
+    right = settled()
+    check(P.config_reads == config_reads and has(right, '+1') and not has(right, '??1'),
+        'returning to a known root reuses verified config and collects fresh file counts')
+    enter('cd ..\\two', TWO); settled()
+    write_fixture(REPO_GD .. '\\config', 'changed while away')
+    P.sparse = true
+    enter('cd ..\\one', ONE); settled()
+    check(P.config_reads > config_reads and has(plain(H.pf:filter()), ' sp '),
+        'config edited while a different repository is active is reloaded on return')
+    os.remove(REPO_GD .. '\\config')
+
+    load_two_repos(nil)
+    beginedit(); H.pf:filter(); settled()
+    enter('cd ..\\two', TWO)
+    enter('echo changed>..\\one\\loose')
+    G.repos[ONE].porcelain = PORC_BEHIND .. '\n? loose'
+    enter('cd ..\\one', ONE)
+    check(has(settled(), '??1'),
+        'a mutation during unconfirmed navigation invalidates saved counts in the previous repository')
+
+    load_snapline({ status_entry_limit = 2, untracked_refresh_interval = 60 })
+    G.gitdir, G.branch = REPO_GD, 'main'
+    P.porcelain = PORC_COMBINED .. '\n? hidden'
+    beginedit(); H.pf:filter(); settled()
+    check(color_at(H.pf:filter(), 'proj') ~= CLEAN_SGR and has(plain(H.pf:rightfilter()), '≥2'),
+        'a truncated tracked prefix leaves the directory color unknown')
+    P.porcelain = PORC_CLEAN
+    write_fixture(tracking, 'moved-again\n')
+    right = settled()
+    check(not has(right, '≥') and has(P.lastcmd, '--untracked-files=normal'),
+        'ref-only refresh after truncation requests complete untracked data')
+
+    load_snapline(nil)
+    G.gitdir, G.branch = REPO_GD, 'main'
+    P.porcelain, P.sparse = PORC_CLEAN, true
+    local cfg = REPO_GD .. '\\config'
+    local padding = string.rep('x', 4096)
+    write_fixture(cfg, 'a' .. padding)
+    beginedit(); H.pf:filter(); settled()
+    check(has(plain(H.pf:filter()), ' sp '), 'effective sparse config sets the sparse marker')
+    P.sparse = false
+    write_fixture(cfg, 'b' .. padding)
+    settled()
+    check(not has(plain(H.pf:filter()), ' sp '),
+        'same-length config edit outside its tail clears the sparse marker')
+
+    -- Same size, timestamp and sampled ends. Common status refreshes inside
+    -- the fallback window must not keep extending semantic reconciliation.
+    load_snapline(nil)
+    G.gitdir, G.branch = REPO_GD, 'main'
+    local prefix, tail = string.rep('x', 16500), string.rep('y', 600)
+    write_fixture(cfg, prefix .. 'a' .. tail)
+    P.porcelain, P.sparse = PORC_CLEAN, true
+    beginedit(); H.pf:filter(); settled()
+    write_fixture(cfg, prefix .. 'b' .. tail)
+    P.sparse = false
+    NOW = NOW + 16
+    enter('git add -u'); settled()
+    NOW = NOW + 16
+    settled()
+    check(not has(plain(H.pf:filter()), ' sp '), 'large sampled config reconciles despite intervening refreshes')
+    os.remove(cfg)
+
+    load_snapline(nil)
+    G.gitdir, G.branch = REPO_GD, 'main'
+    P.porcelain = PORC_CLEAN
+    P.config_output = 'command line:\0irrelevant.big\n' .. string.rep('x', 70000) ..
+        '\0command line:\0core.sparsecheckout\nyes\0'
+    beginedit(); H.pf:filter(); settled()
+    check(has(plain(H.pf:filter()), ' sp '), 'config parser preserves NUL fields after an oversized value')
+
+    load_two_repos(nil)
+    beginedit(); H.pf:filter(); settled()
+    enter('cd ..\\plain', PLAIN); settled()
+    local spawns = P.spawns
+    for _ = 1, 5 do enter('ver'); settled() end
+    check(P.spawns == spawns, 'neutral input outside Git reuses the negative discovery result')
+    G.repos[PLAIN] = { gitdir = REPO2_GD, branch = 'main', porcelain = PORC_STAGED }
+    enter('git init')
+    check(has(settled(), '+1'), 'git init invalidates the negative discovery cache without waiting for expiry')
+end
 
 -- Regression for "coroutine failed: cannot resume dead coroutine": creating
 -- a coroutine from inside a scheduled coroutine mutates clink's registry

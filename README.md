@@ -9,26 +9,26 @@ Prompt theme for Windows+cmd+[Clink](https://github.com/chrisant996/clink) rende
   * Renders the left and right prompts from cached values: **18µs** per pair in the sample below. Git collection runs asynchronously.
   * Keeps the last result visible while a refresh is pending; status glyphs are dimmed until the new result arrives.
   * Blank Enter reuses fresh git status without spawning a Git process.
-  * Status-neutral commands (```cls```, ```dir```, ```type```, ```git log```, ```git diff```, ... with no redirection) also reuse fresh status. The default reuse window is 10 seconds, including blank Enter.
-  * ```cd``` within the same repo retains the repository cache object - no field copying, blank flash, or extra git run.
+  * Status-neutral commands (```cls```, ```dir```, ```type```, ```git log```, ... with no redirection) also reuse fresh status. The default reuse window is 10 seconds, including blank Enter.
+  * On a directory change, Git resolves the worktree and index in the background. A fresh status can be reused after Git confirms the same worktree. This also works through a junction or a quoted path.
 
 ### Background updates
 
   * Collects status, upstream counts, and stash count in one async porcelain process. There is no separate stash process or synchronous stash probe.
   * Reuses the untracked count between full scans (2 seconds by default); commands that can change files force a full scan.
   * Async status survives Enter: on a slow repo the refresh lands on a later prompt instead of being canceled and restarted by every command.
-  * A short-lived idle metadata watcher notices identity/config/action/ref updates (including reftable repositories) without Clink stretching its cadence. Ref-only changes reuse the throttled untracked count. It deliberately does not scan the working tree.
+  * The idle watcher tracks the effective index, config sources, excludes file, operation markers, and loose, packed and reftable refs. It reads up to 16 KiB plus a 512-byte tail per metadata file and watches up to 12 additional config sources. Larger files and include sets get a full background Git check about every 30 seconds. Ordinary edits to working files are picked up by the next status scan.
   * Async status runs with ```--no-optional-locks``` so it never takes ```index.lock``` and never collides with git commands typed at the prompt.
   * One-time hint to enable ```core.fsmonitor``` when git status is repeatedly slow.
 
 ### Bounds and recovery
 
   * Streams and time-slices status parsing to a ~1ms budget so huge outputs cannot monopolize the input thread.
-  * Bounds status parsing at 100,000 changed paths by default; ```≥100000``` marks counts as lower bounds. Obsolete refreshes are coalesced to at most two status processes.
+  * Bounds status parsing at 100,000 changed paths by default; ```≥100000``` marks counts as lower bounds. A switch can start a new collector while one superseded collector drains. Repeated switches to the same busy worktree share that limit.
   * Applies status transactionally: repository generations and before/after metadata signatures prevent stale or cross-repository results from entering the cache.
   * Refuses to fall back to blocking Git when ```prompt.async=false``` (the prompt shows ```async-off```).
   * Skips Git integration when either the working directory or Git metadata is remote/UNC because filesystem calls can block unpredictably.
-  * An internal error never breaks the prompt: the status stays dimmed and the error is printed once at the next prompt boundary.
+  * If collection fails, the right prompt shows `git?` and dims previous counts. A truncated scan leaves the directory color neutral until it has evidence about untracked paths.
 
 ### Benchmark
 
@@ -115,10 +115,14 @@ All knobs live in the ```config``` table at the top of ```snapline.lua``` (reuse
 
 ## Installation
 
-Copy the ```.lua``` file into Clink configuration folder. Ensure terminal uses Nerd Fonts. Requires Clink 1.7.0 or newer (the script silently no-ops on older versions). When another ```.clinkprompt``` is selected, Snapline automatically stands down instead of mixing two prompts.
+Copy the ```.lua``` file into Clink configuration folder. Ensure terminal uses Nerd Fonts. Use Clink 1.7.0 or newer and Git 2.31 or newer. Discovery uses Git’s canonical path output. [Git 2.31 rev-parse manual](https://git-scm.com/docs/git-rev-parse/2.31.0) When another ```.clinkprompt``` is selected, Snapline automatically stands down instead of mixing two prompts.
 
 ## Tests
 
 Run the integration-style harness with Clink's Lua runtime:
 
     clink lua test\harness.lua
+
+Run the live regression replay on Windows with Git 2.45 or newer, `clink_x64` on PATH, and Python with `pywinpty` installed. It starts real Clink sessions and tests the checked-out add-on against the fixtures from the November review.
+
+    py test/live_review.py
