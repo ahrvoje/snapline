@@ -285,12 +285,25 @@ local function repo_key(gd, common, root, index)
 end
 
 -- true when any given path is on a network drive
+-- os.getdrivetype classifies only a UNC path or a volume root: 'Z:\' is
+-- 'remote', but 'Z:\work' is 'invalid'.  Always ask about the root.
 local function any_remote(...)
     for i = 1, select('#', ...) do
         local p = select(i, ...)
-        if p and os.getdrivetype(p) == 'remote' then return true end
+        if p then
+            local full = p:match('^%a:') and p or os.getfullpathname(p) or p
+            local drive = full:match('^%a:')
+            if os.getdrivetype(drive and drive .. '\\' or full) == 'remote' then return true end
+        end
     end
     return false
+end
+
+-- Exact comparison, except for the drive letter: cmd keeps it as typed
+-- ('c:\repo') while Git reports the canonical form ('C:\repo').
+local function same_path(a, b)
+    return a == b or (type(a) == 'string' and type(b) == 'string' and
+        a:sub(2) == b:sub(2) and a:sub(1, 1):lower() == b:sub(1, 1):lower())
 end
 
 local function on_main_thread()
@@ -427,6 +440,8 @@ local session_refresh_started = false  -- one refresh decision per input line se
 local last_input_neutral = false -- the last submitted line provably couldn't change git state
 local last_start, last_dur_s     -- command duration measurement
 local watcher = nil              -- this session's repo watcher coroutine
+local SYNC_BUDGET = 0.050        -- seconds; a slower prompt boundary is reported once per folder
+local slow_boundary = {}
 
 -- ===== python environment =====
 
@@ -594,8 +609,8 @@ local function refresh_runtime_cache()
     if env == '\0\0\0\0' and not os.isfile(join(cwd, '.git')) then
         gd = git.isgitdir(cwd)
     end
-    if not moved and repo and gd and repo.git_dir == gd and
-        not repo.identity_stale and repo.root == cwd then
+    if not moved and repo and gd and same_path(repo.git_dir, gd) and
+        not repo.identity_stale and same_path(repo.root, cwd) then
         local branch = git.getbranch(gd, true)
         if branch and branch ~= '.invalid' and branch ~= repo.branch then
             repo.status = new_status()
@@ -1933,8 +1948,16 @@ clink.onbeginedit(function ()
         end
         notes = {}
     end
+    local started = clock()
     refresh_runtime_cache()
     if cache.repo and cache.repo.git_dir then
         refresh_fetch_age(cache.repo, false)
+    end
+    -- This is all the filesystem work Snapline does before the prompt is
+    -- drawn.  Name the folder when it stalls, so a slow prompt can be traced.
+    local spent = clock() - started
+    if spent > SYNC_BUDGET and not slow_boundary[cache.cwd] then
+        slow_boundary[cache.cwd] = true
+        note(format('snapline: prompt boundary blocked for %s in %s', fmt_duration(spent), cache.cwd))
     end
 end)

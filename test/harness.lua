@@ -179,7 +179,12 @@ local function make_git_stub()
                 local r = G.repos[dir]
                 return r and r.gitdir
             end
-            if dir == (G.root or 'C:\\work\\proj') then return G.gitdir end
+            local root = G.root or 'C:\\work\\proj'
+            if dir == root then return G.gitdir end
+            -- Like Clink, answer with the drive letter the caller used.
+            if G.gitdir and dir and dir:sub(2) == root:sub(2) and dir:lower() == root:lower() then
+                return dir:sub(1, 1) .. G.gitdir:sub(2)
+            end
         end,
         getsystemname = function () return 'git' end,
         hasstash = function () return false end,
@@ -282,6 +287,8 @@ os.getalias = function (name)
     end
 end
 os.getdrivetype = function (path)
+    -- Like the real API, classify only a UNC path or a volume root.
+    if not (path:match('^[\\/][\\/]') or path:match('^%a:[\\/]?$')) then return 'invalid' end
     return (P.remote or (P.remote_path and path and
         path:lower():find(P.remote_path:lower(), 1, true))) and 'remote' or 'fixed'
 end
@@ -1076,6 +1083,42 @@ P.remote_path, P.porcelain = 'Z:', PORC_STAGED
 beginedit(); H.pf:filter(); tick(); H.pf:filter()
 check(P.calls == 1 and plain(H.pf:rightfilter()):find('+1', 1, true) ~= nil,
     'remote opt-in keeps status async without remote watcher probes')
+
+-- A folder below the root of a mapped network drive is remote too.
+load_snapline(nil)
+G.root, G.gitdir, G.branch = 'Z:\\work\\proj', 'Z:\\work\\proj\\.git', 'main'
+CWD.path, P.remote_path = 'Z:\\work\\proj', 'Z:'
+beginedit(); left = H.pf:filter(); tick()
+check(P.spawns == 0 and plain(left):find('main', 1, true) == nil,
+    'a folder on a mapped network drive is skipped without any Git process')
+
+-- cmd keeps the drive letter as typed; Git reports the canonical one.
+load_snapline({ watch_repo = false })
+G.gitdir, G.branch = 'C:\\work\\proj\\.git', 'main'
+CWD.path, P.porcelain = 'c:\\work\\proj', PORC_STAGED
+beginedit(); H.pf:filter(); tick(); H.pf:filter()
+local case_spawns = P.spawns
+endedit('git add case'); beginedit(); H.pf:filter()
+check(color_at(H.pf:rightfilter(), '+1') == DIM_SGR,
+    'lower-case drive letter keeps the last status visible during a refresh')
+tick()
+check(P.spawns == case_spawns + 1,
+    'lower-case drive letter does not repeat repository discovery')
+
+-- A stalled prompt boundary names its folder, once.
+load_snapline({ watch_repo = false })
+P.clock_step = 0.06
+beginedit()
+P.clock_step = 0
+endedit(''); beginedit()
+check(select(2, table.concat(H.printed, '\n'):gsub('prompt boundary blocked for %S+ in C:\\work\\proj', '')) == 1,
+    'a slow prompt boundary is reported with its folder')
+P.clock_step = 0.06
+endedit(''); beginedit()
+P.clock_step = 0
+endedit(''); beginedit()
+check(select(2, table.concat(H.printed, '\n'):gsub('prompt boundary blocked', '')) == 1,
+    'a slow prompt boundary is reported once per folder')
 
 load_snapline({ watch_repo = false })
 G.gitdir, G.branch = REPO_GD, 'main'
