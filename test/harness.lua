@@ -3,10 +3,14 @@
 --
 --     clink lua test\harness.lua        (from the repo root)
 --
--- It builds a fake .git tree next to this script and needs no real repo.
-local HERE = debug.getinfo(1, 'S').source:match('^@(.*[\\/])') or '.\\'
+-- Each run owns a new temporary tree, including when two suites run at once.
+local script_dir = debug.getinfo(1, 'S').source:match('^@(.*[\\/])') or '.\\'
+local SNAPLINE = script_dir .. '..\\snapline.lua'
+local fixture_name = 'snapline-harness-' .. os.createguid()
+local fixture_dir = path.join(os.gettemppath(), fixture_name)
+assert(not os.isdir(fixture_dir) and os.mkdir(fixture_dir))
+local HERE = fixture_dir .. '\\'
 local REPO_GD  = HERE .. 'fakerepo\\.git'
-local SNAPLINE = HERE .. '..\\snapline.lua'
 
 local function write_fixture(path, content)
     local f = assert(io.open(path, 'wb'))
@@ -15,23 +19,23 @@ local function write_fixture(path, content)
 end
 
 -- fixture tree with real files: stash reflog with 2 entries, FETCH_HEAD
--- 5 days old (mtime set via powershell), index/HEAD/refs for the watcher
+-- 5 days old, index/HEAD/refs for the watcher
 do
-    os.execute('cmd /c rmdir /s /q "' .. HERE .. 'fakerepo" 2>nul')
-    os.execute('cmd /c mkdir "' .. REPO_GD .. '\\logs\\refs" "' .. REPO_GD .. '\\refs\\heads" 2>nul')
+    assert(os.mkdir(REPO_GD .. '\\logs\\refs'))
+    assert(os.mkdir(REPO_GD .. '\\refs\\heads'))
     write_fixture(REPO_GD .. '\\index', 'DIRC fake index content')
     write_fixture(REPO_GD .. '\\HEAD', 'ref: refs/heads/main\n')
     write_fixture(REPO_GD .. '\\FETCH_HEAD', 'abc123 def456 fetched\n')
     write_fixture(REPO_GD .. '\\logs\\refs\\stash', 'l1 stash@{0}\nl2 stash@{1}\n')
     write_fixture(REPO_GD .. '\\refs\\heads\\main', 'abc123\n')
-    os.execute('powershell -NoProfile -Command "(Get-Item \'' .. REPO_GD ..
-        '\\FETCH_HEAD\').LastWriteTime = (Get-Date).AddDays(-5)" >nul')
+    assert(os.touch(REPO_GD .. '\\FETCH_HEAD', os.time() - 5 * 86400))
 end
 
 local DIRTY_SGR = '\27[38;2;200;90;90m'
 local CLEAN_SGR = '\27[32m'
 local DIM_SGR   = '\27[38;5;242m'
 local REAL_CONSOLE = console
+local REAL_CLOCK = os.clock
 
 local tests, fails = 0, 0
 local function check(cond, name)
@@ -70,7 +74,7 @@ end
 local H  -- per-suite harness state
 local G = {}  -- git repo state
 local P = { calls = 0, lastcmd = '', porcelain = '', fail = false, slow = false,
-            raise = false, stash_count = 2, config_value = '',
+            raise = false, stash_count = 2,
             errorlevel = 0, aliases = {}, env = {}, async = true,
             remote = false, remote_path = nil, clock_step = 0,
             registration_fail = false, close_hook = nil,
@@ -113,6 +117,11 @@ end
 local function make_clink_stub()
     return {
         promptfilter = function () H.pf = {}; return H.pf end,
+        promptcoroutine = function (f, cookie)
+            if not H.prompt_jobs[cookie] then
+                H.prompt_jobs[cookie] = coroutine.create(function () f(true) end)
+            end
+        end,
         onbeginedit = function (f) H.beginedit[#H.beginedit + 1] = f end,
         onendedit = function (f) H.endedit[#H.endedit + 1] = f end,
         onfilterinput = function (f) H.filterinput[#H.filterinput + 1] = f end,
@@ -120,6 +129,9 @@ local function make_clink_stub()
         runcoroutineuntilcomplete = function (co)
             if P.registration_fail then error('simulated coroutine registration failure') end
             H.keep[co] = true
+        end,
+        runonmain = function (f)
+            if select(2, coroutine.running()) then f() else H.onmain[#H.onmain + 1] = f end
         end,
         setcoroutineinterval = function () end,
         setcoroutinename = function () end,
@@ -141,7 +153,6 @@ local function make_console_stub()
             local cells = REAL_CONSOLE and REAL_CONSOLE.cellcount and REAL_CONSOLE.cellcount(text)
             return cells or #plain(text)
         end,
-        getwidth = function () return H.console_width end,
     }
 end
 
@@ -197,9 +208,33 @@ end
 
 io.popenyield = function (cmd)
     local out = ''
+    if cmd:find('mode.com" con', 1, true) then
+        P.width_reads = P.width_reads + 1
+        while P.hold_width do coroutine.yield() end
+        local output = 'Rows:  30\r\nColumns:   ' .. H.console_width .. '\r\nPage:  852\r\n'
+        return {read = function () return output end}, function () return true end
+    end
+    if cmd:find('snapline metadata', 1, true) then
+        local key = assert(cmd:match("local k='(SNAPLINE_PROBE_%x+_%d+_)'"))
+        local count = tonumber(assert(cmd:match(',k,(%d+)%)')))
+        P.probes = P.probes + 1
+        if P.hold_probe and not P.held_key and P.env[key .. '1'] == 'snapshot' then
+            P.held_key = key
+            while P.hold_probe do coroutine.yield() end
+        end
+        -- Exercise the shipped child entry point and the Windows CRT's
+        -- stdout LF translation, including inside binary fingerprints.
+        local child = assert(loadfile(assert(P.env[key .. '0'])))
+        local bytes = child('snapline metadata', key, count):gsub('\n', '\r\n')
+        return {read = function () return bytes end}, function () return true end
+    end
     P.spawns = P.spawns + 1
     if cmd:find('config --includes', 1, true) then P.config_reads = P.config_reads + 1 end
-    if cmd:find('status --porcelain', 1, true) then
+    if cmd:find('/pyvenv.cfg', 1, true) then
+        P.venv_probes = P.venv_probes + 1
+        local f = io.open(P.env.VIRTUAL_ENV .. '\\pyvenv.cfg', 'rb')
+        if f then out = f:read(8192) or ''; f:close() end
+    elseif cmd:find('status --porcelain', 1, true) then
         P.calls = P.calls + 1
         P.lastcmd, P.lastcwd = cmd, CWD.path
         local lines = {}
@@ -215,7 +250,10 @@ io.popenyield = function (cmd)
         out = table.concat(lines, '\n')
     elseif cmd:find('rev-parse --path-format', 1, true) then
         local gd, workspace, root = git.getgitdir()
-        if not gd then return { read = function () return '' end }, function () return nil, 'exit', 128 end end
+        if not gd then
+            return { read = function () return 'fatal: not a git repository (or any of the parent directories): .git\n' end },
+                function () return nil, 'exit', 128 end
+        end
         local common = git.getcommondir() or gd
         root = G.root or (not G.repos and 'C:\\work\\proj') or root
         out = table.concat({'true', gd, common, root, gd .. '\\index'}, '\n') .. '\n'
@@ -225,15 +263,18 @@ io.popenyield = function (cmd)
     elseif cmd:find('config --includes', 1, true) then
         out = P.config_output or 'command line:\0branch.main.merge\nrefs/heads/main\0'
         if P.sparse then out = out .. 'command line:\0core.sparsecheckout\ntrue\0' end
-    elseif cmd:find('config --get', 1, true) then
-        P.lastcmd, P.lastcwd = cmd, CWD.path
-        out = P.config_value or ''
     end
     local yielded = false
     local pos = 1
     local file = {
         read = function (_, mode)
+            if cmd:find('status --porcelain', 1, true) then
+                P.status_read_size = math.max(P.status_read_size, type(mode) == 'number' and mode or math.huge)
+            end
             if P.raise and cmd:find('status --porcelain', 1, true) then error('simulated popen read failure') end
+            while P.blocked and P.blocked[CWD.path] and cmd:find('status --porcelain', 1, true) do
+                coroutine.yield()
+            end
             if P.slow and not yielded and cmd:find('status --porcelain', 1, true) then
                 yielded = true
                 coroutine.yield()
@@ -242,6 +283,10 @@ io.popenyield = function (cmd)
                 if pos > #out then return nil end
                 local chunk = out:sub(pos, pos + mode - 1)
                 pos = pos + #chunk
+                if cmd:find('status --porcelain', 1, true) then
+                    P.status_bytes = P.status_bytes + #chunk
+                    NOW = NOW + P.status_read_cost
+                end
                 return chunk
             end
             if mode == '*l' then
@@ -272,13 +317,15 @@ io.popenyield = function (cmd)
     end
 end
 
-os.getcwd = function () return CWD.path end
-os.chdir = function (path)
-    if P.chdir_fail then return false end
-    CWD.path = path
-    return true
+os.getcwd = function ()
+    if P.chdir_fail and not select(2, coroutine.running()) then return nil end
+    return CWD.path
 end
-os.getenv = function (name) return P.env[name] end
+os.getenv = function (name)
+    if name == 'COLUMNS' then return P.env.COLUMNS or tostring(H.console_width) end
+    return P.env[name]
+end
+os.setenv = function (name, value) P.env[name] = value; return true end
 os.geterrorlevel = function () return P.errorlevel end
 os.getaliases = function () return P.aliases end
 os.getalias = function (name)
@@ -300,6 +347,7 @@ end
 
 -- ===== session simulation =====
 local function beginedit()
+    H.prompt_jobs = {}
     for i = 1, #H.beginedit do H.beginedit[i]() end
 end
 
@@ -340,10 +388,13 @@ local function tick()
             end
         end
     end
+    local callbacks = H.onmain
+    H.onmain = {}
+    for _, callback in ipairs(callbacks) do callback() end
 end
 
 local function load_snapline(overrides)
-    H = { cos = {}, keep = {}, beginedit = {}, endedit = {}, filterinput = {},
+    H = { cos = {}, keep = {}, onmain = {}, beginedit = {}, endedit = {}, filterinput = {},
           refilters = 0, printed = {}, pf = nil, active_prompt = '', console_width = 200 }
     rawset(_G, 'snapline_config', overrides)
     rawset(_G, 'clink', make_clink_stub())
@@ -357,10 +408,16 @@ local function load_snapline(overrides)
     G.action_step, G.action_total = nil, nil
     G.branch_git_dir, G.branch_fast = nil, nil
     G.gitdir_calls = 0
-    P.config_reads = 0
+    P.config_reads, P.status_read_size = 0, 0
+    P.status_bytes, P.status_read_cost = 0, 0
+    P.venv_probes = 0
+    P.width_reads = 0
+    P.hold_width = false
+    P.probes, P.held_key, P.hold_probe = 0, nil, false
     P.calls, P.spawns, P.lastcmd, P.porcelain, P.config_output = 0, 0, '', '', nil
     P.fail, P.slow, P.raise, P.stash_count = false, false, false, 2
-    P.config_value, P.errorlevel, P.aliases, P.env, P.sparse = '', 0, {}, {}, false
+    P.blocked = nil
+    P.errorlevel, P.aliases, P.env, P.sparse = 0, {}, {}, false
     P.async, P.remote, P.remote_path, P.clock_step = true, false, nil, 0
     P.registration_fail, P.close_hook = false, nil
     P.chdir_fail, P.lastcwd = false, nil
@@ -416,8 +473,11 @@ local PORC_COMBINED = table.concat({
 
 -- =====================================================================
 print('===== suite 1: default config =====')
+local create_guid = os.createguid
+os.createguid = function () return nil end
 load_snapline(nil)
-check(H.pf ~= nil and H.pf.filter ~= nil, 'snapline loaded and registered a prompt filter')
+os.createguid = create_guid
+check(H.pf ~= nil and H.pf.filter ~= nil, 'snapline still registers the prompt if Windows cannot create a GUID')
 
 -- T1 outside a repo
 beginedit()
@@ -426,7 +486,8 @@ local right = H.pf:rightfilter()
 check(left ~= nil, 'empty getclinkprompt value keeps snapline active')
 check(plain(left):find('proj > ', 1, true) ~= nil, 'non-repo left prompt shows dir and marker')
 check(plain(right):match('%d%d:%d%d:%d%d') ~= nil, 'right prompt shows clock')
-check(P.spawns == 0, 'outside discovery starts no subprocess on the input thread')
+check(P.spawns == 0 and P.probes == 0, 'outside discovery starts no subprocess on the input thread')
+tick() -- the first background discovery confirms this is an ordinary folder
 
 -- Last-command duration is content-width, not padded to a fixed field.
 endedit('echo duration')
@@ -454,20 +515,22 @@ endedit('git checkout main')
 beginedit()
 left  = H.pf:filter()
 right = H.pf:rightfilter()
-check(plain(left):find('main', 1, true) ~= nil, 'left prompt shows branch')
-check(plain(left):find('Ri3/12', 1, true) ~= nil, 'left prompt shows action step/total progress')
-check(G.branch_git_dir == REPO_GD and G.branch_fast == true,
-    'branch lookup reuses git dir and requests nonblocking fast mode')
+check(not plain(left):find('', 1, true), 'the first render waits for evidence before showing a branch')
 check(plain(right):find('…', 1, true) ~= nil, 'placeholder … while first status collects')
 check(color_at(right, '…') == DIM_SGR, 'placeholder is dimmed')
 check(P.calls == 0, 'prompt render spawned nothing synchronously')
+local cold_refilters = H.refilters
 tick()
+left = plain(H.pf:filter())
+check(left:find('main', 1, true) ~= nil and G.branch_git_dir == nil,
+    'background collection shows the branch without calling Clink’s unbounded HEAD reader')
+check(left:find('Ri3/12', 1, true) ~= nil, 'the confirmed snapshot shows the action and step/total progress')
 check(P.calls == 1, 'exactly one git status ran')
 check(P.lastcmd:find('--show-stash', 1, true) ~= nil, 'status command collects stash count')
 check(P.lastcmd:find('--ignore-submodules=dirty', 1, true) ~= nil and
       P.lastcmd:find('--ignore-submodules=all', 1, true) == nil,
     'status preserves changed submodule commits without scanning nested dirt')
-check(H.refilters == 1, 'async apply refiltered the prompt')
+check(H.refilters == cold_refilters + 1, 'async apply refiltered the prompt')
 left  = H.pf:filter()
 right = H.pf:rightfilter()
 check(P.calls == 1, 'refilter did not spawn another git (session gate)')
@@ -655,7 +718,7 @@ check(P.calls == calls0 + 1, 'watcher stable after refresh (no spawn loop)')
 
 -- T11b push from another terminal: only the remote-tracking ref moves,
 -- ahead count must clear without Enter
-os.execute('cmd /c mkdir "' .. REPO_GD .. '\\refs\\remotes\\origin" 2>nul')
+assert(os.mkdir(REPO_GD .. '\\refs\\remotes\\origin'))
 fh = io.open(REPO_GD .. '\\refs\\remotes\\origin\\main', 'wb')
 fh:write('abc123\n'); fh:close()
 P.porcelain = PORC_STAGED
@@ -687,7 +750,7 @@ check(plain(H.pf:rightfilter()):find('⇡1', 1, true) ~= nil,
 tick()
 
 -- Reftable stacks change through tables.list rather than loose refs.
-os.execute('cmd /c mkdir "' .. REPO_GD .. '\\reftable" 2>nul')
+assert(os.mkdir(REPO_GD .. '\\reftable'))
 fh = io.open(REPO_GD .. '\\reftable\\tables.list', 'wb')
 fh:write('one.ref\n'); fh:close()
 local reftable_calls = P.calls
@@ -701,7 +764,7 @@ check(P.calls == reftable_calls + 1, 'watcher detects same-size reftable stack r
 tick()
 
 -- Rebase progress files are watched by content so progress updates while idle.
-os.execute('cmd /c mkdir "' .. REPO_GD .. '\\rebase-merge" 2>nul')
+assert(os.mkdir(REPO_GD .. '\\rebase-merge'))
 fh = io.open(REPO_GD .. '\\rebase-merge\\msgnum', 'wb')
 fh:write('1\n'); fh:close()
 fh = io.open(REPO_GD .. '\\rebase-merge\\end', 'wb')
@@ -863,19 +926,23 @@ check(warning_text:find('status_format.modified', 1, true) ~= nil and
 
 -- =====================================================================
 print('===== suite 4: fsmonitor hint boolean handling =====')
-load_snapline({ fsmonitor_hint_threshold = 0, fsmonitor_hint_count = 1 })
-G.gitdir, G.branch = REPO_GD, 'main'
-P.porcelain = PORC_STAGED
-P.config_value = 'false\n'
-beginedit(); H.pf:filter(); tick()
-endedit(''); beginedit()
-local hint_text = table.concat(H.printed, '\n')
-check(hint_text:find('core.fsmonitor true', 1, true) ~= nil,
-    'explicit core.fsmonitor=false does not suppress performance hint')
+for _, example in ipairs({
+    { '\nfalse', true, 'explicit false' }, { '\n', true, 'empty value' }, { '', false, 'valueless key' },
+    { '\ntrue', false, 'explicit true' }, { '\nC:/hooks/monitor', false, 'hook path' },
+}) do
+    load_snapline({ fsmonitor_hint_threshold = 0, fsmonitor_hint_count = 1 })
+    G.gitdir, G.branch = REPO_GD, 'main'
+    P.porcelain = PORC_STAGED
+    P.config_output = 'command line:\0core.fsmonitor' .. example[1] .. '\0'
+    beginedit(); H.pf:filter(); tick()
+    endedit(''); beginedit()
+    local hint = table.concat(H.printed, '\n'):find('core.fsmonitor true', 1, true) ~= nil
+    check(hint == example[2], 'fsmonitor hint respects ' .. example[3])
+end
 
 -- =====================================================================
 print('===== suite 5: adaptive layout + repository states =====')
-os.execute('cmd /c mkdir "' .. REPO_GD .. '\\info" 2>nul')
+assert(os.mkdir(REPO_GD .. '\\info'))
 write_fixture(REPO_GD .. '\\index.lock', 'owner')
 write_fixture(REPO_GD .. '\\shallow', 'abc123\n')
 write_fixture(REPO_GD .. '\\info\\sparse-checkout', '/*\n')
@@ -916,6 +983,31 @@ H.console_width = left_cells + 4 + console.cellcount('7ms') - 1
 left = H.pf:filter()
 check(H.pf:rightfilter() == '', 'right prompt hides only when command timing cannot fit')
 H.console_width = 200
+P.env.COLUMNS = '17'
+endedit(''); beginedit(); H.pf:filter(); tick()
+check(plain(H.pf:rightfilter()):find('origin', 1, true) ~= nil,
+    'background measurement corrects an explicitly wrong COLUMNS')
+local width_reads = P.width_reads
+endedit(''); beginedit(); H.pf:filter(); tick()
+check(P.width_reads == width_reads, 'a fresh width is reused across Enter')
+P.env.COLUMNS = ''
+H.console_width = left_cells + 4 + console.cellcount('0ms')
+endedit(''); beginedit(); H.pf:filter(); tick()
+check(plain(H.pf:rightfilter()) == '0ms', 'missing COLUMNS still fits a narrow console')
+H.console_width = 200
+NOW = NOW + 2
+H.pf:filter(); tick()
+check(plain(H.pf:rightfilter()):find('origin', 1, true) ~= nil,
+    'a resize refilter remeasures the console without a COLUMNS hint')
+P.env.COLUMNS = nil
+P.hold_width = true
+NOW = NOW + 2
+H.pf:filter(); tick()
+local held_reads = P.width_reads
+for _ = 1, 3 do endedit(''); beginedit(); H.pf:filter(); tick() end
+P.hold_width = false
+tick()
+check(P.width_reads == held_reads, 'a pending console query survives rapid Enter without duplicate children')
 
 P.porcelain = PORC_CLEAN
 P.stash_count = 0
@@ -984,6 +1076,39 @@ P.clock_step = 0
 tick(); H.pf:filter()
 check(plain(H.pf:rightfilter()):find('!160', 1, true) ~= nil,
     'time-sliced parser resumes and applies the complete result')
+
+do
+    load_snapline({ status_entry_limit = false, watch_repo = false })
+    G.gitdir, G.branch, P.stash_count = REPO_GD, 'main', 0
+    -- The next record's type and XY straddle a chunk boundary. Its pathname
+    -- may be arbitrarily large in an index built via git update-index.
+    local header = '# branch.head main\n? '
+    P.porcelain = header .. string.rep('x', 16 * 16384 - #header - 3) .. '\n1 MM tail'
+    beginedit(); H.pf:filter(); tick(); H.pf:filter()
+    right = plain(H.pf:rightfilter())
+    check(P.status_read_size <= 16384 and right:find('!1 +1 ??1', 1, true),
+        'long index paths use bounded reads and preserve XY split across buffers')
+
+    local bytes = P.status_bytes
+    P.status_read_cost = 0.002
+    endedit('git add -u'); beginedit(); H.pf:filter(); tick()
+    check(P.status_bytes - bytes == 16384, 'a long status record yields after its first slow chunk')
+    P.status_read_cost, P.porcelain = 0, PORC_CLEAN
+    endedit('git restore .'); beginedit(); H.pf:filter(); tick(); H.pf:filter()
+    check(P.status_bytes - bytes < 32768 and not plain(H.pf:rightfilter()):find('??1', 1, true),
+        'superseding a scan within a long record closes it without consuming the remaining bytes')
+
+    P.porcelain = PORC_CLEAN:gsub('%+0 %-0', '+2147483648 -0') .. '\n? untouched'
+    endedit('git add -u'); beginedit(); H.pf:filter(); tick(); H.pf:filter()
+    right = plain(H.pf:rightfilter())
+    check(right:find('⇡?', 1, true) and right:find('??1', 1, true),
+        'an out-of-range upstream count stays unknown while valid file counts remain visible')
+
+    P.porcelain = '# branch.head ' .. string.rep('a', 132000) .. '\n? unverified'
+    endedit('git checkout other'); beginedit(); H.pf:filter(); tick(); H.pf:filter()
+    check(plain(H.pf:rightfilter()):find('git?', 1, true) and #H.pf:filter() < 1000,
+        'an oversized identity header fails visibly without publishing a partial branch name')
+end
 
 -- =====================================================================
 print('===== suite 7: overload recovery and nonblocking policy =====')
@@ -1091,6 +1216,19 @@ CWD.path, P.remote_path = 'Z:\\work\\proj', 'Z:'
 beginedit(); left = H.pf:filter(); tick()
 check(P.spawns == 0 and plain(left):find('main', 1, true) == nil,
     'a folder on a mapped network drive is skipped without any Git process')
+do
+    local probes = P.probes
+    P.remote_path, P.porcelain = nil, PORC_STAGED
+    G.root, G.gitdir = HERE .. 'fakerepo', REPO_GD
+    NOW = NOW + 29
+    tick(); tick()
+    local quiet = P.spawns == 0 and P.probes == probes
+    NOW = NOW + 2
+    tick(); tick(); tick()
+    left = plain(H.pf:filter())
+    check(quiet and P.calls == 1 and left:find('main', 1, true) and plain(H.pf:rightfilter()):find('+1', 1, true),
+        'a skipped mapped drive remapped local is discovered once at the idle reconciliation deadline')
+end
 
 -- cmd keeps the drive letter as typed; Git reports the canonical one.
 load_snapline({ watch_repo = false })
@@ -1137,20 +1275,33 @@ check(table.concat(H.printed, '\n'):find('watch_interval', 1, true) ~= nil,
     'zero watcher interval is rejected instead of creating a hot loop')
 
 local VENV = HERE .. 'fakevenv'
-os.execute('cmd /c mkdir "' .. VENV .. '" 2>nul')
+assert(os.mkdir(VENV))
 write_fixture(VENV .. '\\pyvenv.cfg', 'version = 3.11.0\n')
 load_snapline(nil)
 P.env.VIRTUAL_ENV = VENV
+P.env.PYTHON_VERSION = '3.10'
 beginedit(); H.pf:filter()
+check(P.venv_probes == 0 and plain(H.pf:rightfilter()):find('py3.10:venv', 1, true),
+    'virtual environment fallback renders before the child reads pyvenv.cfg')
+tick()
 check(plain(H.pf:rightfilter()):find('py3.11:venv', 1, true) ~= nil,
     'python environment version initializes from bounded config content')
 write_fixture(VENV .. '\\pyvenv.cfg', 'version = 3.12.0\n')
 NOW = NOW + 6
-endedit(''); beginedit(); H.pf:filter()
+endedit(''); beginedit(); H.pf:filter(); tick()
 check(plain(H.pf:rightfilter()):find('py3.12:venv', 1, true) ~= nil,
     'same-path virtual environment rebuild invalidates after the short TTL')
 os.remove(VENV .. '\\pyvenv.cfg')
-os.remove(VENV)
+NOW = NOW + 6
+endedit(''); beginedit(); H.pf:filter(); tick()
+check(plain(H.pf:rightfilter()):find('py3.10:venv', 1, true) ~= nil,
+    'removing pyvenv.cfg restores the environment fallback')
+P.env.VIRTUAL_ENV = [[\\.\pipe\unused]]
+local probes_before_pipe = P.venv_probes
+endedit(''); beginedit(); H.pf:filter(); tick()
+check(P.venv_probes == probes_before_pipe and plain(H.pf:rightfilter()):find('py3.10:venv', 1, true),
+    'device paths never open a virtual environment config stream')
+os.rmdir(VENV)
 
 load_snapline({ watch_repo = false })
 G.gitdir, G.branch = REPO_GD, 'main'
@@ -1198,7 +1349,7 @@ print('===== suite 9: repository switches and the per-coroutine working director
 -- status for every other one.
 local ONE, TWO, PLAIN = 'C:\\work\\one', 'C:\\work\\two', 'C:\\work\\plain'
 local REPO2_GD = HERE .. 'fakerepo\\two\\.git'
-os.execute('cmd /c mkdir "' .. REPO2_GD .. '" 2>nul')
+assert(os.mkdir(REPO2_GD))
 write_fixture(REPO2_GD .. '\\index', 'DIRC second index')
 write_fixture(REPO2_GD .. '\\HEAD', 'ref: refs/heads/main\n')
 local PORC_BEHIND = (PORC_CLEAN:gsub('%+0 %-0', '+0 -1'))
@@ -1281,6 +1432,25 @@ P.slow = false
 check(not has(settled(), '⇣') and P.lastcwd == TWO,
     'the next repository is collected after the stale in-flight result is dropped')
 
+-- Whichever of two stalled jobs finishes first must release its slot.
+do
+    local third = 'C:\\work\\third'
+    for _, first_free in ipairs({ONE, TWO}) do
+        load_two_repos({watch_repo = false})
+        G.repos[third] = {gitdir = REPO_GD, branch = 'main', porcelain = PORC_STAGED}
+        P.blocked = {[ONE] = true, [TWO] = true}
+        beginedit(); H.pf:filter(); settled()
+        enter('cd ..\\two', TWO); settled()
+        enter('cd ..\\third', third); settled()
+        check(P.calls == 2, 'two blocked collectors bound the number of running status processes')
+        P.blocked[first_free] = nil
+        check(has(settled(), '+1') and P.calls == 3 and P.lastcwd == third,
+            'third directory becomes ready without Enter when ' .. first_free .. ' finishes first')
+        P.blocked = nil
+        settled()
+    end
+end
+
 -- cd to a subfolder of the same repository while its collection is running:
 -- a neutral directory change still has to confirm ownership of the new cwd
 load_two_repos(nil)
@@ -1314,15 +1484,46 @@ right = settled()
 check(P.calls == stuck_calls + 1 and P.lastcwd == TWO and not has(right, '⇣') and not has(right, '…'),
     'status recovers on the next prompt once the folder is reachable')
 
--- the fsmonitor config read is a second git process: it must also run in the
--- current repository
+-- Read hook settings together with each repository's effective config.
 load_two_repos({ fsmonitor_hint_threshold = 0, fsmonitor_hint_count = 1 })
-P.config_value = 'true\n'
+P.config_output = 'command line:\0core.fsmonitor\ntrue\0'
 beginedit(); H.pf:filter(); settled()
+P.config_output = 'command line:\0core.fsmonitor\nfalse\0'
 enter('cd ..\\two', TWO)
 settled()
-check(has(P.lastcmd, 'config --get core.fsmonitor') and P.lastcwd == TWO,
-    'fsmonitor config is read from the current repository')
+check(not has(table.concat(H.printed), 'core.fsmonitor true'), 'first repository has its own enabled fsmonitor')
+enter('')
+check(has(table.concat(H.printed), 'core.fsmonitor true') and P.lastcwd == TWO,
+    'second repository has its own disabled fsmonitor')
+
+do
+    load_two_repos({watch_repo = false, adaptive_right_prompt = false})
+    beginedit(); H.pf:filter(); settled()
+    local original_calls = P.calls
+    local spaces = (' '):rep(7900)
+    local function fastest(f)
+        local best = math.huge
+        for _ = 1, 3 do
+            local start = REAL_CLOCK()
+            f()
+            best = math.min(best, REAL_CLOCK() - start)
+        end
+        return best
+    end
+    check(fastest(function () endedit('git log' .. spaces .. 'x') end) < 0.050,
+        'long internal whitespace in a submitted command stays under 50 ms')
+    beginedit(); H.pf:filter(); settled()
+    check(P.calls == original_calls, 'long neutral command still reuses status')
+    P.env.UV_ACTIVE = '1'
+    P.env.PYTHON_VERSION = ('1'):rep(8190) .. ' v3.12'
+    P.env.CONDA_PROMPT_MODIFIER = ' (a' .. spaces .. 'x) '
+    CWD.path = 'C:\\' .. ('z'):rep(8190) .. '\\child\\'
+    check(fastest(function () beginedit(); H.pf:filter() end) < 0.050,
+        'long environment values and path components stay under 50 ms')
+    check(has(plain(H.pf:filter()), '{a' .. spaces .. 'x}') and
+        has(plain(H.pf:filter()), 'child > ') and has(plain(H.pf:rightfilter()), 'py3.12:uv'),
+        'environment whitespace, embedded version and trailing path separator are parsed correctly')
+end
 
 -- =====================================================================
 print('===== suite 10: live review regressions =====')
@@ -1470,6 +1671,156 @@ do
     check(has(settled(), '+1'), 'git init invalidates the negative discovery cache without waiting for expiry')
 end
 
+do
+    load_snapline(nil)
+    G.gitdir, G.root, G.branch = os.getfullpathname(REPO_GD), os.getfullpathname(HERE .. 'fakerepo'), 'main'
+    CWD.path = G.root .. '\\sub'
+    local included = G.gitdir .. '\\included.ini'
+    write_fixture(included, '[core]\n\tsparseCheckout = false\n')
+    P.config_output = 'file:.git/config\0includeif.onbranch:alternate.path\nincluded.ini\0'
+    P.porcelain = PORC_CLEAN
+    beginedit(); H.pf:filter(); settled()
+    P.sparse = true
+    P.porcelain = PORC_CLEAN:gsub('branch.head main', 'branch.head alternate')
+    enter('git switch alternate'); settled()
+    check(has(plain(H.pf:filter()), ' sp '), 'onbranch include changes effective config without a file edit')
+    P.sparse = false
+    write_fixture(included, '[core]\n\tsparseCheckout = off\n')
+    settled()
+    check(not has(plain(H.pf:filter()), ' sp '), 'relative config include is watched from a nested cwd')
+    os.remove(included)
+
+    local progress = G.gitdir .. '\\rebase-merge'
+    os.mkdir(progress)
+    write_fixture(progress .. '\\msgnum', '1e99\n')
+    write_fixture(progress .. '\\end', '8\n')
+    settled()
+    local action = plain(H.pf:filter())
+    check(has(action, 'Rm') or has(action, 'Ri'), 'damaged progress keeps the action visible without crashing')
+    os.remove(progress .. '\\msgnum')
+    os.remove(progress .. '\\end')
+
+    load_snapline({watch_repo = false})
+    P.env.GIT_CEILING_DIRECTORIES = os.getfullpathname(HERE .. 'fakerepo')
+    CWD.path = P.env.GIT_CEILING_DIRECTORIES .. '\\sub'
+    beginedit(); H.pf:filter()
+    local right = settled()
+    check(not has(right, 'git?') and not has(right, '…') and not has(plain(H.pf:filter()), ''),
+        'Git discovery ceiling hides a repository above the working directory')
+end
+
+-- Nothing in .git changes when an editor writes a working file, and a
+-- new repository can appear above or below the last known worktree root.
+do
+    load_two_repos({ untracked_refresh_interval = 3600 })
+    beginedit(); H.pf:filter(); settled()
+    local calls = P.calls
+    G.repos[ONE].porcelain = PORC_DIRTY
+    NOW = NOW + 31
+    local right = settled()
+    check(has(right, '??1') and has(right, '!1') and P.calls == calls + 1,
+        'idle reconciliation sees tracked and untracked edits without any Git metadata write')
+    G.repos[ONE].porcelain = PORC_CLEAN
+    NOW = NOW + 31
+    right = settled()
+    check(not has(right, '??1') and not has(right, '!1') and P.calls == calls + 2,
+        'idle reconciliation clears vanished working files even with a long untracked throttle')
+    settled()
+    check(P.calls == calls + 2, 'idle reconciliation parks between full scans')
+    P.slow = true
+    NOW = NOW + 31
+    tick(); tick()  -- periodic status has opened its pipe and yielded
+    calls = P.calls
+    NOW = NOW + 61
+    P.slow = false
+    settled()
+    check(P.calls == calls, 'a periodic scan slower than its interval still parks after completion')
+
+    local child = ONE .. '\\nested'
+    enter('cd nested', child); settled()
+    G.repos[child] = { gitdir = REPO2_GD, branch = 'nested', porcelain = PORC_STAGED:gsub('head main', 'head nested') }
+    NOW = NOW + 31
+    check(has(settled(), '+1') and has(plain(H.pf:filter()), 'nested'),
+        'creating a nested repository around the idle prompt replaces its original repository')
+
+    load_two_repos({watch_repo = false})
+    CWD.path = child
+    beginedit(); H.pf:filter(); settled()
+    G.repos[child] = { gitdir = REPO2_GD, branch = 'nested', porcelain = PORC_STAGED:gsub('head main', 'head nested') }
+    write_fixture(REPO2_GD .. '\\index.lock', '')
+    enter('git init')
+    check(has(settled(), '+1') and has(plain(H.pf:filter()), 'LOCK'),
+        'creating a nested repo uses its own metadata on the next prompt with the watcher off')
+    os.remove(REPO2_GD .. '\\index.lock')
+
+    -- Removing a worktree gitfile leaves its actual Git directory intact.
+    load_two_repos({watch_repo = false})
+    local marker_temp = os.tmpname()
+    local root = marker_temp .. '-worktree'
+    assert(os.mkdir(root))
+    write_fixture(root .. '\\.git', 'gitdir: ../two/.git\n')
+    G.repos[root] = { gitdir = REPO2_GD, branch = 'main', porcelain = PORC_STAGED }
+    CWD.path = root
+    beginedit(); H.pf:filter(); settled()
+    G.repos[root] = nil
+    os.remove(root .. '\\.git')
+    enter('move .git ..')
+    right = settled()
+    check(not has(right, 'git?') and not has(plain(H.pf:filter()), ''),
+        'removing a gitfile leaves Git immediately even with its former metadata still on disk')
+    os.rmdir(root)
+    os.remove(marker_temp)
+
+    load_two_repos(nil)
+    CWD.path = PLAIN .. '\\child'
+    beginedit(); H.pf:filter(); settled()
+    G.repos[PLAIN] = { gitdir = REPO2_GD, branch = 'main', porcelain = PORC_STAGED }
+    NOW = NOW + 31
+    check(has(settled(), '+1'), 'an idle directory discovers a new repository in an ancestor')
+
+    load_two_repos(nil)
+    CWD.path, P.registration_fail = PLAIN, true
+    beginedit(); H.pf:filter(); settled()
+    enter('ver'); settled()
+    P.registration_fail = false
+    G.repos[PLAIN] = { gitdir = REPO2_GD, branch = 'main', porcelain = PORC_STAGED }
+    NOW = NOW + 31
+    check(has(settled(), '+1'), 'a session-scoped worker can rediscover Git after neutral input outside a repo')
+
+    load_two_repos(nil)
+    P.chdir_fail = true
+    beginedit(); H.pf:filter()
+    check(has(settled(), 'git?'), 'discovery failure is visible before a retry')
+    P.chdir_fail = false
+    NOW = NOW + 31
+    check(has(settled(), '⇣1'), 'transient discovery failure recovers while idle')
+    P.fail = true
+    enter('git add -u')
+    check(has(settled(), 'git?'), 'status failure is visible before a retry')
+    P.fail = false
+    NOW = NOW + 31
+    right = settled()
+    check(has(right, '⇣1') and not has(right, 'git?'), 'transient status failure recovers while idle')
+end
+
+do
+    load_two_repos(nil)
+    beginedit(); H.pf:filter(); settled()
+    P.hold_probe = true
+    tick()
+    local probes = P.probes
+    for i = 1, 200 do H.pf:filter(); H.pf:rightfilter() end
+    check(P.held_key and P.probes == probes and has(plain(H.pf:rightfilter()), '⇣1'),
+        'cached prompts remain available while a metadata child is stalled')
+    local refs = H.refilters
+    enter('cd ..\\two', TWO)
+    check(P.env[P.held_key .. '0'] == nil and P.env[P.held_key .. '1'] == nil,
+        'canceling a stalled watch releases its inherited request variables')
+    P.hold_probe = false
+    check(not has(settled(), '⇣1') and P.lastcwd == TWO and H.refilters == refs + 1,
+        'switching repositories during a yielded metadata probe discards the obsolete probe')
+end
+
 -- Regression for "coroutine failed: cannot resume dead coroutine": creating
 -- a coroutine from inside a scheduled coroutine mutates clink's registry
 -- mid-traversal, so clink can resume an already-dead entry.  Every creation
@@ -1479,4 +1830,7 @@ check(creates_inside_co == 0,
 
 print('')
 print(string.format('%d tests, %d failures', tests, fails))
-if fails > 0 then error('FAILURES') end
+if fails > 0 then error('FAILURES; fixtures in ' .. fixture_dir) end
+assert(path.getdirectory(os.getfullpathname(fixture_dir)) == os.gettemppath():gsub('[\\/]+$', ''))
+assert(os.execute([[powershell -NoProfile -Command "Remove-Item -LiteralPath ([IO.Path]::Combine([IO.Path]::GetTempPath(), ']] ..
+    fixture_name .. [[')) -Recurse -Force"]]))

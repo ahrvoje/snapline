@@ -10,21 +10,22 @@ Prompt theme for Windows+cmd+[Clink](https://github.com/chrisant996/clink) rende
   * Keeps the last result visible while a refresh is pending; status glyphs are dimmed until the new result arrives.
   * Blank Enter reuses fresh git status without spawning a Git process.
   * Status-neutral commands (```cls```, ```dir```, ```type```, ```git log```, ... with no redirection) also reuse fresh status. The default reuse window is 10 seconds, including blank Enter.
-  * On a directory change, Git resolves the worktree and index in the background. A fresh status can be reused after Git confirms the same worktree. This also works through a junction or a quoted path.
+  * On a directory change, Snapline shows the folder immediately. Git resolves the worktree and index in the background. A fresh status can be reused after Git confirms ownership, including through a junction or a quoted path.
 
 ### Background updates
 
   * Collects status, upstream counts, and stash count in one async porcelain process. There is no separate stash process or synchronous stash probe.
   * Reuses the untracked count between full scans (2 seconds by default); commands that can change files force a full scan.
   * Async status survives Enter: on a slow repo the refresh lands on a later prompt instead of being canceled and restarted by every command.
-  * The idle watcher tracks the effective index, config sources, excludes file, operation markers, and loose, packed and reftable refs. It reads up to 16 KiB plus a 512-byte tail per metadata file and watches up to 12 additional config sources. Larger files and include sets get a full background Git check about every 30 seconds. Ordinary edits to working files are picked up by the next status scan.
+  * A separate Clink process reads the effective index, config sources, excludes file, operation markers, and loose, packed and reftable refs. By default the watcher checks every two seconds. It samples up to 16 KiB plus a 512-byte tail per metadata file and watches up to 12 additional config sources.
+  * While idle, Snapline also rediscovers the repository and requests a full status scan about 30 seconds after the last full reconciliation finishes. This picks up ordinary working-file edits, new enclosing repositories, and repairs after a failed scan. A command that can change files requests a refresh immediately.
   * Async status runs with ```--no-optional-locks``` so it never takes ```index.lock``` and never collides with git commands typed at the prompt.
   * One-time hint to enable ```core.fsmonitor``` when git status is repeatedly slow.
 
 ### Bounds and recovery
 
-  * Streams and time-slices status parsing to a ~1ms budget so huge outputs cannot monopolize the input thread.
-  * Bounds status parsing at 100,000 changed paths by default; ```≥100000``` marks counts as lower bounds. A switch can start a new collector while one superseded collector drains. Repeated switches to the same busy worktree share that limit.
+  * Reads porcelain output in 16 KiB chunks and yields after about 1 ms of parsing. An oversized pathname can be counted from its status bytes. A branch or upstream header that exceeds the 128 KiB parser limit produces a visible collection failure.
+  * Bounds status parsing at 100,000 changed paths by default. `≥100000` marks counts as lower bounds. One obsolete collection may finish while another directory starts collecting. If both slots are busy, the first available slot serves the latest directory.
   * Applies status transactionally: repository generations and before/after metadata signatures prevent stale or cross-repository results from entering the cache.
   * Refuses to fall back to blocking Git when ```prompt.async=false``` (the prompt shows ```async-off```).
   * Skips Git integration when either the working directory or Git metadata is remote/UNC because filesystem calls can block unpredictably.
@@ -39,7 +40,7 @@ Measured on **2026-10-17** in this repository (12 tracked files), with default S
   * Status collection with the untracked count reused: **35ms**.
   * The collection times include Git and parsing; normal prompt rendering does not wait for them. The benchmark command itself runs synchronously.
   * Results are grouped by work type and sorted by duration within each group. Red means more than 10ms per call.
-  * Type ```snapline-bench``` at the prompt to re-measure on your machine. [Recorded output](resources/benchmark.txt).
+  * Type ```snapline-bench``` at the prompt to re-measure on your machine.
 
     <img src="resources/clink_benchmark.png" alt="Clink metadata and subprocess timings compared with Snapline cached rendering and async status collection" width="640" style="margin-left: 50px">
 
@@ -123,6 +124,6 @@ Run the integration-style harness with Clink's Lua runtime:
 
     clink lua test\harness.lua
 
-Run the live regression replay on Windows with Git 2.45 or newer, `clink_x64` on PATH, and Python with `pywinpty` installed. It starts real Clink sessions and tests the checked-out add-on against the fixtures from the November review.
+Run the live regression on Windows with Git 2.45 or newer, `clink_x64` on PATH, and Python 3 with `pywinpty` installed. It builds temporary repositories, injects Snapline into a separate Clink session, and checks discovery, worktrees, reftable, recovery, 40,000 tracked deletions, and the 50 ms foreground callback budget.
 
     py test/live_review.py
