@@ -119,13 +119,22 @@ local function make_clink_stub()
         promptfilter = function () H.pf = {}; return H.pf end,
         promptcoroutine = function (f, cookie)
             if not H.prompt_jobs[cookie] then
-                H.prompt_jobs[cookie] = coroutine.create(function () f(true) end)
+                -- Clink runs the filters again when a prompt coroutine completes.
+                H.prompt_jobs[cookie] = coroutine.create(function ()
+                    f(true)
+                    H.refilter_pending = true
+                end)
             end
         end,
         onbeginedit = function (f) H.beginedit[#H.beginedit + 1] = f end,
         onendedit = function (f) H.endedit[#H.endedit + 1] = f end,
         onfilterinput = function (f) H.filterinput[#H.filterinput + 1] = f end,
-        refilterprompt = function () H.refilters = H.refilters + 1 end,
+        -- From a coroutine, Clink runs the filters again as soon as control
+        -- returns to the main thread.
+        refilterprompt = function ()
+            H.refilters = H.refilters + 1
+            H.refilter_pending = true
+        end,
         runcoroutineuntilcomplete = function (co)
             if P.registration_fail then error('simulated coroutine registration failure') end
             H.keep[co] = true
@@ -206,12 +215,19 @@ local function make_git_stub()
     }
 end
 
-io.popenyield = function (cmd)
+io.popenyield = function (cmd, mode)
     local out = ''
+    -- A cmd AutoRun command prints before every child. Text mode drops its CR.
+    local autorun = P.autorun and (mode == 'rb' and P.autorun or P.autorun:gsub('\r\n', '\n')) or ''
     if cmd:find('mode.com" con', 1, true) then
         P.width_reads = P.width_reads + 1
         while P.hold_width do coroutine.yield() end
         local output = 'Rows:  30\r\nColumns:   ' .. H.console_width .. '\r\nPage:  852\r\n'
+        -- With a cmd AutoRun command, answer in the layout of the real tool.
+        if P.autorun then
+            output = autorun .. '\nStatus for device CON:\n----------------------\n' ..
+                '    Lines:          30\n    Columns:        ' .. H.console_width .. '\n    Code page:      852\n\n'
+        end
         return {read = function () return output end}, function () return true end
     end
     if cmd:find('snapline metadata', 1, true) then
@@ -225,11 +241,18 @@ io.popenyield = function (cmd)
         -- Exercise the shipped child entry point and the Windows CRT's
         -- stdout LF translation, including inside binary fingerprints.
         local child = assert(loadfile(assert(P.env[key .. '0'])))
-        local bytes = child('snapline metadata', key, count):gsub('\n', '\r\n')
+        local reply = assert(cmd:match("io%.write%('([^']+)',"))
+        local bytes = (P.autorun or '') .. reply .. child('snapline metadata', key, count):gsub('\n', '\r\n')
         return {read = function () return bytes end}, function () return true end
     end
     P.spawns = P.spawns + 1
+    if P.nogit and cmd:find('git --no-optional-locks', 1, true) then
+        -- cmd reports a missing program in the display language and exits with 1
+        return { read = function () return "Der Befehl \"git\" ist entweder falsch geschrieben oder\n" end },
+            function () return nil, 'exit', 1 end
+    end
     if cmd:find('config --includes', 1, true) then P.config_reads = P.config_reads + 1 end
+    if cmd:find('rev-parse --path-format', 1, true) then P.discoveries = P.discoveries + 1 end
     if cmd:find('/pyvenv.cfg', 1, true) then
         P.venv_probes = P.venv_probes + 1
         local f = io.open(P.env.VIRTUAL_ENV .. '\\pyvenv.cfg', 'rb')
@@ -251,7 +274,7 @@ io.popenyield = function (cmd)
     elseif cmd:find('rev-parse --path-format', 1, true) then
         local gd, workspace, root = git.getgitdir()
         if not gd then
-            return { read = function () return 'fatal: not a git repository (or any of the parent directories): .git\n' end },
+            return { read = function () return autorun .. 'fatal: not a git repository (or any of the parent directories): .git\n' end },
                 function () return nil, 'exit', 128 end
         end
         local common = git.getcommondir() or gd
@@ -264,6 +287,7 @@ io.popenyield = function (cmd)
         out = P.config_output or 'command line:\0branch.main.merge\nrefs/heads/main\0'
         if P.sparse then out = out .. 'command line:\0core.sparsecheckout\ntrue\0' end
     end
+    out = autorun .. out
     local yielded = false
     local pos = 1
     local file = {
@@ -317,6 +341,12 @@ io.popenyield = function (cmd)
     end
 end
 
+-- The root of every fake repository holds a .git entry, as on a real disk.
+local real_isdir = os.isdir
+os.isdir = function (p)
+    local root = G.repos and p and p:match('^(.*)\\%.git$')
+    return root and G.repos[root] and true or real_isdir(p)
+end
 os.getcwd = function ()
     if P.chdir_fail and not select(2, coroutine.running()) then return nil end
     return CWD.path
@@ -386,6 +416,11 @@ local function tick()
                 fails = fails + 1
                 print('COROUTINE ERROR: ' .. tostring(err))
             end
+            if H.refilter_pending then
+                H.refilter_pending = false
+                H.pf:filter()
+                H.pf:rightfilter()
+            end
         end
     end
     local callbacks = H.onmain
@@ -408,7 +443,7 @@ local function load_snapline(overrides)
     G.action_step, G.action_total = nil, nil
     G.branch_git_dir, G.branch_fast = nil, nil
     G.gitdir_calls = 0
-    P.config_reads, P.status_read_size = 0, 0
+    P.config_reads, P.status_read_size, P.discoveries = 0, 0, 0
     P.status_bytes, P.status_read_cost = 0, 0
     P.venv_probes = 0
     P.width_reads = 0
@@ -420,6 +455,7 @@ local function load_snapline(overrides)
     P.errorlevel, P.aliases, P.env, P.sparse = 0, {}, {}, false
     P.async, P.remote, P.remote_path, P.clock_step = true, false, nil, 0
     P.registration_fail, P.close_hook = false, nil
+    P.autorun, P.nogit = nil, false
     P.chdir_fail, P.lastcwd = false, nil
     CWD.path = 'C:\\work\\proj'
     NOW = 1000
@@ -1819,6 +1855,211 @@ do
     P.hold_probe = false
     check(not has(settled(), '⇣1') and P.lastcwd == TWO and H.refilters == refs + 1,
         'switching repositories during a yielded metadata probe discards the obsolete probe')
+end
+
+-- =====================================================================
+print('===== suite 11: external review regressions =====')
+do
+    -- An earlier input filter can replace the line with a table of command
+    -- lines. Clink hands that table to the following filters.
+    load_two_repos(nil)
+    beginedit(); H.pf:filter(); settled()
+    local calls = P.calls
+    local ok = pcall(enter, {'ver', 'dir'})
+    settled()
+    check(ok and P.calls == calls, 'a table of neutral command lines reuses the status without an error')
+    G.repos[ONE].porcelain = PORC_STAGED
+    ok = pcall(enter, {'ver', 'git add .'})
+    check(ok and has(settled(), '+1') and P.calls == calls + 1,
+        'a table with a mutating command line refreshes the status')
+    local replaced
+    ok, replaced = pcall(H.filterinput[1], {'snapline-legend'})
+    check(ok and replaced == nil, 'a table of command lines is passed on unchanged')
+
+    -- Clink starts every child with "cmd /c", which runs the AutoRun command.
+    -- Its output comes before the output of the child.
+    local AUTORUN = 'Active code page: 65001\r\n'
+    local tracking = REPO_GD .. '\\refs\\remotes\\origin\\main'
+    local included = REPO_GD .. '\\autorun.ini'
+    write_fixture(tracking, 'behind\n')
+    write_fixture(included, 'a')
+    load_two_repos(nil)
+    P.autorun, P.sparse = AUTORUN, true
+    P.config_output = 'file:' .. included .. '\0branch.main.merge\nrefs/heads/main\0'
+    P.env.COLUMNS = '17'
+    beginedit(); H.pf:filter()
+    local right = settled()
+    check(has(right, '⇣1') and not has(right, 'git?') and #H.printed == 0,
+        'metadata probes read their answer behind cmd AutoRun output')
+    check(has(right, 'origin') and right:match('%d%d:%d%d:%d%d') ~= nil,
+        'the console width is not taken from a number in cmd AutoRun output')
+    G.repos[ONE].porcelain = PORC_CLEAN
+    write_fixture(tracking, 'synced\n')
+    check(not has(settled(), '⇣'), 'the upstream ref is watched behind cmd AutoRun output')
+    P.sparse = false
+    write_fixture(included, 'changed')
+    settled()
+    check(not has(plain(H.pf:filter()), ' sp '), 'the first config origin is watched behind cmd AutoRun output')
+    os.remove(included)
+
+    load_two_repos(nil)
+    P.autorun, P.remote = AUTORUN, true
+    beginedit(); H.pf:filter(); settled()
+    check(P.calls == 0 and not has(plain(H.pf:filter()), 'main'),
+        'the network drive guard reads its answer behind cmd AutoRun output')
+
+    local idle = HERE .. 'idle'
+    assert(os.mkdir(idle))
+    load_two_repos(nil)
+    P.autorun, CWD.path = AUTORUN, idle
+    beginedit(); H.pf:filter(); settled()
+    G.repos[idle] = { gitdir = REPO2_GD, branch = 'main', porcelain = PORC_STAGED }
+    assert(os.mkdir(idle .. '\\.git'))
+    check(has(settled(), '+1'), 'a repository created while idle is found behind cmd AutoRun output')
+    os.rmdir(idle .. '\\.git')
+    os.rmdir(idle)
+
+    -- Without a Git program, cmd answers in the display language.
+    load_two_repos(nil)
+    CWD.path, P.nogit = PLAIN, true
+    beginedit(); H.pf:filter()
+    right = settled()
+    check(not has(right, 'git?') and not has(right, '…'), 'a missing Git program shows no failure in a plain folder')
+    local spawns = P.spawns
+    enter(''); settled(); enter('ver'); settled()
+    check(P.spawns == spawns, 'neutral input does not start a missing Git program again')
+    enter('cd ..\\one', ONE)
+    right = settled()
+    enter('echo x>y'); settled(); enter('')
+    local _, notes = table.concat(H.printed, '\n'):gsub('git cannot be run', '')
+    check(not has(right, 'git?') and not has(plain(H.pf:filter()), 'main') and notes == 1,
+        'a missing Git program is reported once and no repository is shown')
+    P.nogit = false
+    enter('set PATH=restored')
+    check(has(settled(), '⇣1'), 'Git status returns when the program can run again')
+
+    -- A failure whose cause went away must not wait for the next Enter or
+    -- for the slow reconciliation timer.
+    load_two_repos(nil)
+    beginedit(); H.pf:filter(); settled()
+    P.fail = true
+    enter('git add -u')
+    check(has(settled(), 'git?'), 'a status failure is shown')
+    calls, P.fail = P.calls, false
+    NOW = NOW + 2.1
+    right = settled()
+    check(has(right, '⇣1') and not has(right, 'git?') and P.calls == calls + 1,
+        'a transient status failure recovers after one watch interval')
+    P.fail = true
+    enter('git add -u'); settled()
+    calls = P.calls
+    for _ = 1, 3 do
+        NOW = NOW + 2.1
+        right = settled()
+    end
+    check(has(right, 'git?') and P.calls == calls + 1, 'a persistent failure gets one early retry only')
+    P.fail = false
+
+    -- Git commands that start an editor or an external program on the files.
+    load_two_repos(nil)
+    beginedit(); H.pf:filter(); settled()
+    calls = P.calls
+    enter('git grep needle'); settled()
+    enter('git grep --only-matching -e needle'); settled()
+    check(P.calls == calls, 'git grep without an editor reuses the status')
+    for _, line in ipairs({ 'git grep -Ovim needle', 'git grep -nO needle', 'git grep --open-files-in-pager=code needle',
+        'git grep --op needle', 'git log -p --ext-diff', 'git show --ext-diff HEAD' }) do
+        calls = P.calls
+        enter(line); settled()
+        check(P.calls == calls + 1, line .. ' refreshes the status')
+    end
+
+    -- cmd starts the submitted command before the next edit session begins.
+    load_two_repos(nil)
+    beginedit(); H.pf:filter(); settled()
+    P.hold_probe = true
+    tick()
+    local held = P.held_key
+    endedit('ver')
+    check(held and P.env[held .. '0'] == nil and P.env[held .. '1'] == nil,
+        'a canceled watch releases its request variables before the submitted command starts')
+    P.hold_probe = false
+    beginedit(); H.pf:filter(); settled()
+
+    load_two_repos({ fetch_age_min = 600 })
+    assert(os.touch(REPO_GD .. '\\FETCH_HEAD', os.time() - 33 * 60))
+    beginedit(); H.pf:filter()
+    check(has(settled(), '~33m'), 'a fetch age below one hour is shown in minutes')
+    assert(os.touch(REPO_GD .. '\\FETCH_HEAD', os.time() - 5 * 86400))
+
+    -- Clink runs the filters again after Snapline's own refilter and after a
+    -- prompt coroutine. Neither is a terminal resize.
+    local venv = HERE .. 'reviewvenv'
+    assert(os.mkdir(venv))
+    write_fixture(venv .. '\\pyvenv.cfg', 'version = 3.11.0\n')
+    load_two_repos(nil)
+    P.env.VIRTUAL_ENV = venv
+    beginedit(); H.pf:filter(); settled()
+    NOW = NOW + 6
+    local reads, venv_probes = P.width_reads, P.venv_probes
+    G.repos[ONE].porcelain = PORC_STAGED
+    enter('git add .')
+    NOW = NOW + 2
+    tick(); tick(); tick()
+    check(has(plain(H.pf:rightfilter()), '+1') and P.venv_probes == venv_probes + 1 and P.width_reads == reads,
+        'a refilter that Snapline caused starts no console query')
+    NOW = NOW + 2
+    H.pf:filter(); tick()
+    check(P.width_reads == reads + 1, 'a refilter that Clink starts by itself still measures the console')
+    os.remove(venv .. '\\pyvenv.cfg')
+    os.rmdir(venv)
+
+    -- A command in a folder below the worktree root needs no Git discovery
+    -- while no level up to the root can hold another repository.
+    load_two_repos({watch_repo = false})
+    CWD.path = ONE .. '\\src\\deep'
+    beginedit(); H.pf:filter(); settled()
+    local discoveries = P.discoveries
+    G.repos[ONE].porcelain = PORC_STAGED
+    enter('git add .')
+    check(has(settled(), '+1') and P.discoveries == discoveries, 'a command below the worktree root runs no Git discovery')
+    G.repos[ONE .. '\\src'] = { gitdir = REPO2_GD, branch = 'nested', porcelain = PORC_CLEAN:gsub('head main', 'head nested') }
+    enter('git init ..')
+    check(not has(settled(), '+1') and has(plain(H.pf:filter()), 'nested') and P.discoveries == discoveries + 1,
+        'a repository created between the folder and the root is adopted at the next prompt')
+
+    local walk = HERE .. 'walk'
+    assert(os.mkdir(walk .. '\\a\\b'))
+    load_two_repos({watch_repo = false})
+    G.repos[walk] = { gitdir = REPO2_GD, branch = 'main', porcelain = PORC_CLEAN }
+    CWD.path = walk .. '\\a\\b'
+    beginedit(); H.pf:filter(); settled()
+    write_fixture(walk .. '\\a\\HEAD', 'ref: refs/heads/main\n')
+    discoveries = P.discoveries
+    local probes = P.probes
+    enter('git init --bare ..'); settled()
+    check(P.discoveries == discoveries + 1, 'a possible Git directory between the folder and the root leaves discovery to Git')
+    check(P.probes == probes + 2, 'a confirmed repository costs no metadata read beyond the usual two')
+    os.remove(walk .. '\\a\\HEAD')
+    enter('echo x>y'); settled()
+    check(P.discoveries == discoveries + 1, 'discovery stops again when that level is ordinary')
+    os.rmdir(walk .. '\\a\\b'); os.rmdir(walk .. '\\a'); os.rmdir(walk)
+
+    load_two_repos({ watch_repo = false, enable_remote_repos = true })
+    CWD.path, P.remote = ONE .. '\\src', true
+    beginedit(); H.pf:filter(); settled()
+    discoveries = P.discoveries
+    enter('git add .'); settled()
+    check(P.discoveries == discoveries + 1, 'an unwatched remote repository keeps Git discovery below its root')
+
+    -- Git names the same system and global config files for most repositories.
+    load_two_repos({watch_repo = false})
+    P.config_output = 'file:C:\\global\\gitconfig\0branch.main.merge\nrefs/heads/main\0'
+    beginedit(); H.pf:filter(); settled()
+    local first_reads = P.config_reads
+    enter('cd ..\\two', TWO); settled()
+    check(first_reads == 2 and P.config_reads == first_reads + 1,
+        'a further repository with the same config files reads config once')
 end
 
 -- Regression for "coroutine failed: cannot resume dead coroutine": creating

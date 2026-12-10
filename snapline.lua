@@ -439,6 +439,7 @@ local function new_status()
         untracked_at = nil, untracked_count = 0, untracked_truncated = false,
         duration = '',           -- collection time, shown with config.profile
         failed = false,          -- the last refresh did not land; status stays dimmed
+        retry = nil,             -- watcher retry of a failure: nil, due clock(), false when used
         unavailable = nil,       -- marker text while prompt.async is off
         baseline = nil,          -- repo signature the shown status corresponds to
     }
@@ -476,6 +477,7 @@ local cache = new_cache()
 local pyvenv = {}                -- pyvenv.cfg probe cache; survives cache resets
 
 local active = true              -- false while another .clinkprompt is selected
+local own_refilter = false       -- Snapline caused the next filter pass; it is not a terminal resize
 local session_refresh_started = false  -- one refresh decision per input line session
 local last_input_neutral = false -- the last submitted line provably couldn't change git state
 local last_start, last_dur_s     -- command duration measurement
@@ -545,10 +547,14 @@ local function start_pyvenv_probe()
         (job.checked_at and clock() - job.checked_at < PYVENV_PROBE_INTERVAL) or
         not on_main_thread() or settings.get('prompt.async') == false then return end
     clink.promptcoroutine(function (async)
+        -- Clink runs the filters again when this function returns. Another
+        -- pass can use the mark while the child runs, so set it once more.
+        own_refilter = true
         if not async or pyvenv ~= job or settings.get('prompt.async') == false then return end
         local command = clink_lua_command(PYVENV_SOURCE)
         if not command then return end
         local content = read_command(command, 'rb', 8192)
+        own_refilter = true
         if pyvenv ~= job then return end
         local lines = '\n' .. (content or '')
         job.version = extract_python_version(lines:match('\n[ \t]*version[ \t]*=[ \t]*([^\r\n]+)') or
@@ -626,7 +632,10 @@ local function refresh_fetch_age(repo, mtime)
     if not min_age or min_age <= 0 then return end
     local age = mtime and os.time() - mtime
     if not age or age < min_age then return end
-    local text = age >= 86400 and format('%dd', floor(age / 86400)) or format('%dh', floor(age / 3600))
+    -- fetch_age_min can be less than an hour: never round a real age to '~0h'.
+    local text = age >= 86400 and format('%dd', floor(age / 86400)) or
+        age >= 3600 and format('%dh', floor(age / 3600)) or
+        age >= 60 and format('%dm', floor(age / 60)) or format('%ds', floor(age))
     repo.fetch_age_prompt = config.color.took .. config.status_format.fetch_age:format(text) .. config.color.reset
 end
 
@@ -748,6 +757,14 @@ local function git_output(args, diagnostics)
     return read_git(args, 'rt', 512 * 1024, diagnostics)
 end
 
+-- The answer of a Git command that prints one line. Clink starts children
+-- with "cmd /c", so a cmd AutoRun command can print lines before that answer.
+local function last_line(s)
+    if not s then return nil end
+    s = s:gsub('\r?\n$', '', 1)
+    return trim(s:match('^.*\n(.*)$') or s)
+end
+
 local function read_status_porcelain(info, scan_untracked)
     local oid = nil
     local entries = 0
@@ -819,7 +836,7 @@ local function read_status_porcelain(info, scan_untracked)
     if info.branch == '(detached)' and oid and oid ~= '(initial)' then
         local head = info.head_branch
         if not head then
-            head = trim(git_output('symbolic-ref --quiet HEAD'))
+            head = last_line(git_output('symbolic-ref --quiet HEAD'))
             head = head and head:match('^refs/heads/(.+)$')
         end
         if head ~= '(detached)' then info.branch = oid:sub(1, 7) end
@@ -922,7 +939,7 @@ local function pack(parts)
 end
 
 local obsolete_probe = {}
-local function read_signature(repo, branch, upstream, full_ref, markers_only)
+local function read_signature(repo, branch, upstream, full_ref, markers_only, walk)
     local gd, common = repo.git_dir, repo.common_dir
     local stamp, sample, attributes = metadata_stamp, file_sample, file_stamp
     refresh_action(repo)
@@ -969,6 +986,20 @@ local function read_signature(repo, branch, upstream, full_ref, markers_only)
     sig.identity = pack({same_path(root_git, gd) and (os.isdir(root_git) and 'dir' or '-') or sample(root_git, 512),
         sample(join(gd, 'commondir'), 256)})
     sig.refs = pack(refs)
+    if walk then
+        -- From the working directory up, Git stops at the first level that
+        -- holds a .git entry or is itself a Git directory, which always has
+        -- a HEAD. Report whether a level below the known root can do that.
+        local top, dir = #(repo.root:gsub('[/\\]+$', '')), walk
+        sig.shadow = '0'
+        while #dir > top do
+            if marker_exists(dir .. '\\.git') or marker_exists(dir .. '\\HEAD') then
+                sig.shadow = '1'
+                break
+            end
+            dir = dir:match('^(.*)[/\\][^/\\]*$') or ''
+        end
+    end
     return sig
 end
 
@@ -981,8 +1012,9 @@ if invocation == 'snapline metadata' then
     if a[1] == 'marker' then return marker_exists(a[2]) and '1' or '0' end
     local repo = {git_dir = a[2], common_dir = a[3], root = a[4], index = a[5],
         is_worktree = not same_path(a[2], a[3]), exclude_file = a[9] ~= '' and a[9] or nil, config_files = {}}
-    for i = 10, #a do repo.config_files[#repo.config_files + 1] = a[i] end
-    local sig = read_signature(repo, a[6] ~= '' and a[6], a[7] ~= '' and a[7], a[8], a[1] == 'markers')
+    for i = 11, #a do repo.config_files[#repo.config_files + 1] = a[i] end
+    local sig = read_signature(repo, a[6] ~= '' and a[6], a[7] ~= '' and a[7], a[8], a[1] == 'markers',
+        a[10] ~= '' and a[10] or nil)
     local fields = {}
     for name, value in pairs(sig) do
         value = tostring(value)
@@ -1012,16 +1044,20 @@ probe = function (args)
     local co, version = coroutine.running(), state_version
     probe_serial = probe_serial + 1
     local key = probe_prefix .. probe_serial .. '_'
-    local cmd = clink_lua_command(format("local k='%s'; io.write(assert(loadfile(os.getenv(k..'0')))('snapline metadata',k,%d))", key, #args))
+    -- Clink starts the child with "cmd /c", so a cmd AutoRun command can print
+    -- first. The child therefore marks the start of its reply.
+    local mark = key .. ':'
+    local cmd = clink_lua_command(format("local k='%s'; io.write('%s',assert(loadfile(os.getenv(k..'0')))('snapline metadata',k,%d))", key, mark, #args))
     if not cmd then error('unable to launch Clink metadata reader', 0) end
     probe_requests[co] = {key = key, count = #args}
     local ok, out = pcall(function ()
         assert(os.setenv(key .. '0', script_path))
         for i, value in ipairs(args) do assert(os.setenv(key .. i, value)) end
         local bytes = assert(read_command(cmd, 'rb', '*a'), 'Clink metadata reader failed')
+        local _, stop = bytes:find(mark, 1, true)
         -- Windows stdout expands LF to CRLF, including in binary index
         -- fingerprints. Undo that translation exactly once.
-        return (bytes:gsub('\r\n', '\n'))
+        return (bytes:sub(assert(stop, 'Clink metadata reader sent no reply') + 1):gsub('\r\n', '\n'))
     end)
     release_probe(co)
     if version ~= state_version then error(obsolete_probe, 0) end
@@ -1029,14 +1065,14 @@ probe = function (args)
     return out ~= '' and out or nil
 end
 
-local function signature(repo, branch, upstream, full_ref, with_markers, exclude_file)
+local function signature(repo, branch, upstream, full_ref, with_markers, exclude_file, walk)
     local markers_only = repo.remote and not config.watch_remote_repo
     if markers_only and not with_markers then
         return {identity = repo.key, config = '', work = '', meta = '', refs = '', fetch = ''}
     end
     if exclude_file == nil then exclude_file = repo.exclude_file end
     local args = {markers_only and 'markers' or 'snapshot', repo.git_dir, repo.common_dir, repo.root, repo.index,
-        branch or '', upstream or '', full_ref or '', exclude_file or ''}
+        branch or '', upstream or '', full_ref or '', exclude_file or '', walk or ''}
     for _, file in ipairs(repo.config_files or {}) do args[#args + 1] = file end
     local data = assert(probe(args), 'empty metadata snapshot')
     local sig, pos = {}, 1
@@ -1112,7 +1148,8 @@ local function load_config(repo)
         end
     end
     local function accept(origin, entry)
-        local file = origin:match('^file:(.+)')
+        -- The first origin can follow lines printed by a cmd AutoRun command.
+        local file = (origin:match('^.*\n(.*)$') or origin):match('^file:(.+)')
         if file then track(file) end
         local key, value = entry:match('^([^\n]+)\n(.*)$')
         key = key or entry
@@ -1141,7 +1178,7 @@ local function load_config(repo)
     end) then return nil end
     table.sort(files)
     if excludes and (excludes:match('^~') or excludes:match('^%%%(')) then
-        excludes = trim(git_output('config --path --get core.excludesFile'))
+        excludes = last_line(git_output('config --path --get core.excludesFile'))
     end
     if not excludes then
         local home = getenv('HOME') or getenv('USERPROFILE')
@@ -1198,6 +1235,7 @@ end
 -- refilterprompt runs the prompt filters, so it is protected like any other
 -- callback invoked from a coroutine
 local function refilter()
+    own_refilter = true
     local ok, err = pcall(clink.refilterprompt)
     if not ok then report_error(err) end
 end
@@ -1259,6 +1297,12 @@ local function discover_repo(job, cwd)
         if code == 128 then
             if output:find('\nfatal: not a git repository (or any ', 1, true) then return nil, true end
             if output:find('\nfatal: this operation must be run in a work tree', 1, true) then return nil, 'bare' end
+        elseif not git_output('--version') then
+            -- cmd reports a missing program in the display language. Git that
+            -- cannot print its version cannot run: no folder is a repository
+            -- here, so do not show a failure in each of them.
+            report_error('git cannot be run (is it on PATH?) - Git status is off')
+            return nil, 'no git'
         end
         return
     end
@@ -1304,6 +1348,16 @@ local function discover_repo(job, cwd)
     return repo, false, previous == repo and same_base
 end
 
+-- True when dir is a folder below root, judged by the path text alone.
+local function is_below(dir, root)
+    local head = root:find('[/\\]$') and root or root .. '\\'
+    return #dir > #head and same_path(dir:sub(1, #head), head)
+end
+
+-- Config files that Git named for the last repository of this session. Most
+-- repositories read the same system and global files.
+local session_config_files
+
 -- Accept porcelain, action and markers only if both metadata observations
 -- describe the same snapshot. Retry config, ref and status changes in place.
 local function collect_stable(job)
@@ -1323,17 +1377,26 @@ local function collect_stable(job)
     local config_env = concat({getenv('GIT_CONFIG_GLOBAL') or '', getenv('GIT_CONFIG_SYSTEM') or '',
         getenv('GIT_CONFIG_NOSYSTEM') or '', getenv('HOME') or '', getenv('XDG_CONFIG_HOME') or '',
         getenv('GIT_CONFIG_PARAMETERS') or ''}, '\0')
-    local first
+    local first, held
     -- At the known worktree root a stable gitfile, commondir and config
     -- still identify the repo. In subdirectories a new .git can shadow it
-    -- at any level, even when the previous root has not changed at all.
-    if not repo.discover and not repo.identity_stale and not job.reconcile and same_path(cwd, repo.root) and
+    -- at any level, even when the previous root has not changed at all, so
+    -- the same child also examines each level from a folder inside the
+    -- worktree up to the root. Without its confirmation Git decides.
+    local walk = repo.root and is_below(cwd, repo.root) and same_path(repo.config_base, repo.root) and cwd or nil
+    if not repo.discover and not repo.identity_stale and not job.reconcile and (walk or same_path(cwd, repo.root)) and
         repo.status.baseline and config_env == repo.config_env and not getenv('GIT_CONFIG_COUNT') then
-        first = signature(repo, repo.branch, repo.status.upstream, repo.ref_branch == repo.branch and repo.ref or nil)
-        if first.identity ~= repo.status.baseline.identity or first.config ~= repo.config_stamp then first = nil end
+        first = signature(repo, repo.branch, repo.status.upstream, repo.ref_branch == repo.branch and repo.ref or nil,
+            nil, nil, walk)
+        if first.identity ~= repo.status.baseline.identity or first.config ~= repo.config_stamp then
+            first = nil
+        elseif walk and first.shadow ~= '0' then
+            first, held = nil, first
+        end
     end
     if not first then
         local reused
+        local known = repo
         repo, response.outside, reused = discover_repo(job, cwd)
         if not repo then
             if response.outside == true then
@@ -1352,6 +1415,9 @@ local function collect_stable(job)
             response.reused = true
             return response
         end
+        -- Git confirmed the repository in spite of that level. The snapshot
+        -- taken before its answer still starts the collection.
+        if repo == known then first = held end
     end
     local st = repo.status
     if job.reconcile then
@@ -1364,6 +1430,9 @@ local function collect_stable(job)
     if config_env ~= repo.config_env or getenv('GIT_CONFIG_COUNT') then
         repo.config_env, repo.config_stamp, st.untracked_at = config_env, nil, nil
     end
+    -- Sample the expected config files before Git reads config for a new
+    -- repository. When Git names the same files, one read is enough.
+    if not repo.config_files then repo.config_files = session_config_files end
     for _ = 1, 7 do
         if version ~= state_version or job.repo ~= cache.repo then return response end
         local before = first or signature(repo, branch, upstream, full_ref)
@@ -1379,7 +1448,7 @@ local function collect_stable(job)
             -- If Git introduced another config origin, sample it before reading
             -- config again. Never bless an edit made while Git was reading it.
             local same_files = concat(files, '\0') == concat(repo.config_files or {}, '\0')
-            repo.config_files = files
+            repo.config_files, session_config_files = files, files
             -- Validate the proposed excludes path and cleared ref mapping in
             -- the same snapshot that starts the next pass.
             local checked = same_files and signature(repo, branch, upstream, nil, false, excludes or false)
@@ -1392,7 +1461,7 @@ local function collect_stable(job)
                 first = checked
             end
         elseif branch and repo.tracks[branch] and repo.ref_branch ~= branch then
-            local ref = trim(git_output('rev-parse --symbolic-full-name --verify @{upstream}')) or ''
+            local ref = last_line(git_output('rev-parse --symbolic-full-name --verify @{upstream}')) or ''
             if version ~= state_version or job.repo ~= cache.repo then return response end
             repo.ref, full_ref, repo.ref_branch = ref, ref, branch
         else
@@ -1455,6 +1524,7 @@ local function apply_status(repo, response)
     apply_markers(repo, response.baseline)
     local status = repo.status
     status.failed, status.unavailable, repo.identity_stale = false, nil, false
+    status.retry = nil
     repo.branch = info.branch or repo.branch
     status.dirty_branch, status.dirty_dir = info.dirty_branch, info.dirty_dir
     status.text = render_status(info)
@@ -1576,8 +1646,21 @@ local function watcher_probe()
         request_refresh()
         return
     end
-    if repo.discover or not repo.git_dir then return end
     local status = repo.status
+    -- A failure can be transient, and nothing sampled below has to change when
+    -- its cause goes away. Retry once per failure, a full watch interval after
+    -- the watcher first sees it. A failure that persists waits for the next
+    -- Enter, metadata change or reconciliation.
+    if status.failed and status.retry ~= false and not refresh_pending and not collecting(repo) then
+        if not status.retry then
+            status.retry = clock() + config.watch_interval
+        elseif clock() >= status.retry then
+            status.retry = false
+            request_refresh()
+            return
+        end
+    end
+    if repo.discover or not repo.git_dir then return end
     local base = status.baseline
     if not base and not status.failed then return end
     local sig = signature(repo, repo.branch, status.upstream, status.full_ref)
@@ -1699,8 +1782,17 @@ local function is_status_neutral_input(line)
         if rest:find('--output', 1, true) then
             return false
         end
+        -- --ext-diff runs the configured external diff program on the files
+        if rest:find('--ext-diff', 1, true) then
+            return false
+        end
         local sub, subrest = rest:match('^(%S+)%s*(.*)')
         sub = sub and sub:lower()
+        -- grep -O and --open-files-in-pager (or an abbreviation of it) open
+        -- the matching files in an editor or pager
+        if sub == 'grep' and (subrest:find('--op', 1, true) or (' ' .. subrest):find('%s%-%a*O')) then
+            return false
+        end
         if NEUTRAL_GIT_SUBS[sub] then
             return true
         end
@@ -1712,11 +1804,24 @@ local function is_status_neutral_input(line)
     return false
 end
 
+local function neutral_line(line)
+    return type(line) == 'string' and (not line:find('%S') or is_status_neutral_input(line))
+end
+
 -- Called for every submitted line.  A blank line or a neutral command lets
 -- the next prompt reuse the cached status; anything else bumps the state
 -- version so an in-flight collection is discarded and a fresh one runs.
 local function record_input(line)
-    last_input_neutral = not line:find('%S') or is_status_neutral_input(line)
+    -- An earlier input filter can replace the line with a table of command
+    -- lines (Clink 1.3.13). cmd runs every one of them.
+    if type(line) == 'table' then
+        last_input_neutral = true
+        for _, command in pairs(line) do
+            last_input_neutral = last_input_neutral and neutral_line(command)
+        end
+    else
+        last_input_neutral = neutral_line(line)
+    end
     if last_input_neutral then return end
     -- A command in an unconfirmed cwd can still write into the last worktree.
     cache.previous = nil
@@ -1793,19 +1898,32 @@ local function width_hint()
     return n and n >= 1 and n <= 32767 and n == floor(n) and n or nil
 end
 
+-- The measured width still holds for an unchanged hint that agrees with it.
+-- A hint that disagrees is measured again after five seconds.
+local function width_is_current(hint)
+    return screen.actual and hint == screen.hint and (hint == screen.actual or clock() - screen.started < 5)
+end
+
 local function start_width_probe()
+    local own = own_refilter
+    own_refilter = false
     if not config.adaptive_right_prompt or not async_enabled() or not on_main_thread() then return end
     if screen.worker and coroutine.status(screen.worker) ~= 'dead' then return end
     local first = screen.first
-    if not first and clock() - (screen.started or 0) < 1 then return end
+    if not first then
+        if clock() - (screen.started or 0) < 1 then return end
+        -- Only a pass that Clink starts by itself can be a terminal resize.
+        -- A pass that Snapline asked for needs no console query, and no
+        -- coroutine, while the measured width holds.
+        if own and width_is_current(width_hint()) then return end
+    end
     screen.first = false
     screen.worker = coroutine.create(function ()
         if not active or not async_enabled() then return end
         -- Readline can publish COLUMNS after the first filter. A resize also
         -- triggers a main-thread refilter, even if a user overrode the hint.
         local hint = width_hint()
-        if first and screen.actual and hint == screen.hint and
-            (hint == screen.actual or clock() - screen.started < 5) then return end
+        if first and width_is_current(hint) then return end
         screen.started = clock()
         -- console.getwidth can wait 500 ms for a pseudoterminal. mode.com
         -- opens CON itself; a redirected Clink child instead reports 80.
@@ -1813,6 +1931,9 @@ local function start_width_probe()
         if not output then return end
         -- The dimensions are the first two numeric lines (rows, columns);
         -- their labels and padding depend on the Windows display language.
+        -- They follow a dashed line. A cmd AutoRun command can print lines
+        -- that end in a number before it.
+        output = output:match('^.*\n%-%-+[ \t]*\r?\n(.*)$') or output
         local numbers = output:gmatch('[ \t]+(%d+)[ \t]*\r?\n')
         numbers()
         local columns = tonumber(numbers() or '')
@@ -2122,6 +2243,7 @@ end
 clink.onfilterinput(function (text)
     if not active then return end
     record_input(text)
+    if type(text) ~= 'string' then return end
     if text:match('^%s*snapline%-bench%s*$') then
         run_bench()
         return '', false
@@ -2135,6 +2257,12 @@ end)
 -- (including cmd's hidden errorlevel capture), never a stale reading.
 clink.onendedit(function ()
     last_start = clock()
+    -- The session-scoped coroutines end with this edit session, and a child
+    -- that one of them started has its own copy of the request variables.
+    -- Remove the variables before cmd starts the submitted command, which
+    -- would otherwise inherit them.
+    release_probe(watcher)
+    if worker and not worker_kept then release_probe(worker) end
 end)
 
 clink.onbeginedit(function ()
