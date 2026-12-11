@@ -939,7 +939,7 @@ local function pack(parts)
 end
 
 local obsolete_probe = {}
-local function read_signature(repo, branch, upstream, full_ref, markers_only, walk)
+local function read_signature(repo, branch, upstream, full_ref, markers_only, walk, entry)
     local gd, common = repo.git_dir, repo.common_dir
     local stamp, sample, attributes = metadata_stamp, file_sample, file_stamp
     refresh_action(repo)
@@ -976,7 +976,8 @@ local function read_signature(repo, branch, upstream, full_ref, markers_only, wa
         repo.is_worktree and stamp(join(gd, 'reftable', 'tables.list')) or '-',
     })
     local refs = { branch or '-', (full_ref and full_ref ~= '' and full_ref) or upstream or '-' }
-    if branch then refs[#refs + 1] = sample(join(common, 'refs', 'heads', branch), 256) end
+    local branch_ref = branch and sample(join(common, 'refs', 'heads', branch), 256)
+    if branch_ref then refs[#refs + 1] = branch_ref end
     if full_ref and full_ref ~= '' then refs[#refs + 1] = sample(join(common, full_ref), 256)
     elseif upstream then
         refs[#refs + 1] = sample(join(common, 'refs', 'remotes', upstream), 256)
@@ -985,6 +986,12 @@ local function read_signature(repo, branch, upstream, full_ref, markers_only, wa
     local root_git = join(repo.root, '.git')
     sig.identity = pack({same_path(root_git, gd) and (os.isdir(root_git) and 'dir' or '-') or sample(root_git, 512),
         sample(join(gd, 'commondir'), 256)})
+    -- Sample the usual tracking ref on first entry. Git still decides the
+    -- actual mapping; only an exact fingerprint match can reuse this scan.
+    if entry and branch then
+        local origin = 'refs/remotes/origin/' .. branch
+        sig.origin_refs = pack({branch, origin, branch_ref, sample(join(common, origin), 256)})
+    end
     sig.refs = pack(refs)
     if walk then
         -- From the working directory up, Git stops at the first level that
@@ -1014,7 +1021,7 @@ if invocation == 'snapline metadata' then
         is_worktree = not same_path(a[2], a[3]), exclude_file = a[9] ~= '' and a[9] or nil, config_files = {}}
     for i = 11, #a do repo.config_files[#repo.config_files + 1] = a[i] end
     local sig = read_signature(repo, a[6] ~= '' and a[6], a[7] ~= '' and a[7], a[8], a[1] == 'markers',
-        a[10] ~= '' and a[10] or nil)
+        a[10] ~= '' and a[10] or nil, a[1] == 'entry')
     local fields = {}
     for name, value in pairs(sig) do
         value = tostring(value)
@@ -1065,13 +1072,13 @@ probe = function (args)
     return out ~= '' and out or nil
 end
 
-local function signature(repo, branch, upstream, full_ref, with_markers, exclude_file, walk)
+local function signature(repo, branch, upstream, full_ref, with_markers, exclude_file, walk, entry)
     local markers_only = repo.remote and not config.watch_remote_repo
     if markers_only and not with_markers then
         return {identity = repo.key, config = '', work = '', meta = '', refs = '', fetch = ''}
     end
     if exclude_file == nil then exclude_file = repo.exclude_file end
-    local args = {markers_only and 'markers' or 'snapshot', repo.git_dir, repo.common_dir, repo.root, repo.index,
+    local args = {markers_only and 'markers' or entry and 'entry' or 'snapshot', repo.git_dir, repo.common_dir, repo.root, repo.index,
         branch or '', upstream or '', full_ref or '', exclude_file or '', walk or ''}
     for _, file in ipairs(repo.config_files or {}) do args[#args + 1] = file end
     local data = assert(probe(args), 'empty metadata snapshot')
@@ -1103,9 +1110,9 @@ local function reconcile_due(repo)
     return not repo.reconcile_at or clock() >= repo.reconcile_at
 end
 
-local function same_signature(a, b)
+local function same_signature(a, b, alternate_refs)
     return a.identity == b.identity and a.work == b.work and a.meta == b.meta and
-        a.fetch == b.fetch and a.refs == b.refs
+        a.fetch == b.fetch and (a.refs == b.refs or (alternate_refs ~= nil and alternate_refs == b.refs))
 end
 
 -- Git emits pairs of NUL-terminated origin and key/value fields. Bound both
@@ -1245,6 +1252,11 @@ local function collecting(repo)
     return inflight ~= nil and inflight.repo == repo and inflight.version == state_version
 end
 
+local function display_repo(repo)
+    if repo and collecting(repo) and not repo.status.unavailable and inflight.preview then return inflight.preview end
+    return repo
+end
+
 -- Ask for a status refresh of the current state.  Callable from any context:
 -- it never creates a coroutine, it only marks work pending and wakes the
 -- parked worker.
@@ -1356,7 +1368,26 @@ end
 
 -- Config files that Git named for the last repository of this session. Most
 -- repositories read the same system and global files.
-local session_config_files
+local session_config_files, session_excludes
+
+local function set_git_fields(repo, info)
+    local status = repo.status
+    repo.branch = info.branch
+    status.dirty_branch, status.dirty_dir = info.dirty_branch, info.dirty_dir
+    status.text = render_status(info)
+    status.upstream, status.upstream_prompt = info.upstream, upstream_prompt(info.upstream, info.branch)
+    repo.stash_prompt = info.stash_count > 0 and
+        (config.color.clean .. config.status_format.stashed:format(info.stash_count) .. config.color.reset) or ''
+end
+
+local function show_entry_status(job, info)
+    -- This view belongs only to the current job. It never supplies freshness
+    -- timestamps, watcher baselines, or counts for the next collection.
+    job.preview = new_repo()
+    job.preview.info = info
+    set_git_fields(job.preview, info)
+    refilter()
+end
 
 -- Accept porcelain, action and markers only if both metadata observations
 -- describe the same snapshot. Retry config, ref and status changes in place.
@@ -1433,10 +1464,36 @@ local function collect_stable(job)
     -- Sample the expected config files before Git reads config for a new
     -- repository. When Git names the same files, one read is enough.
     if not repo.config_files then repo.config_files = session_config_files end
+    local entry, early_info, early_duration, entry_files, entry_excludes
+    if not st.text and not st.failed and not repo.remote and not repo.config_stamp and
+        not (draining_job and draining_job.repo.key == repo.key) then
+        entry_files, entry_excludes = repo.config_files, repo.exclude_file or session_excludes
+        if not entry_files then
+            -- Discover the paths before sampling them. The normal config
+            -- check below still verifies the contents and the ref mapping.
+            local files, _, _, _, excludes = load_config(repo)
+            if not files or version ~= state_version or job.repo ~= cache.repo then return response end
+            entry_files, entry_excludes, repo.config_files = files, excludes, files
+        end
+        entry = signature(repo, branch, upstream, full_ref, false, entry_excludes or false, nil, true)
+        local t = clock()
+        early_info = collect_status(st, repo, entry.head_branch)
+        early_duration = clock() - t
+        if not early_info or version ~= state_version or job.repo ~= cache.repo then return response end
+        show_entry_status(job, early_info)
+        first = entry
+    end
     for _ = 1, 7 do
         if version ~= state_version or job.repo ~= cache.repo then return response end
         local before = first or signature(repo, branch, upstream, full_ref)
         first = nil
+        if entry and before.identity ~= entry.identity then
+            repo.identity_stale = true
+            state_version = state_version + 1
+            request_refresh()
+            refilter()
+            return response
+        end
         branch = branch or before.head_branch
         job.before = before
         if st.baseline and before.work ~= st.baseline.work then st.untracked_at = nil end
@@ -1456,6 +1513,7 @@ local function collect_stable(job)
                 repo.config_stamp, repo.sparse, repo.tracks = before.config, sparse, tracks
                 repo.config_branch = onbranch and (branch or '')
                 repo.exclude_file = excludes
+                session_excludes = excludes
                 repo.fsmonitor = fsmonitor
                 repo.ref_branch, repo.ref, full_ref = nil, nil, nil
                 first = checked
@@ -1475,10 +1533,23 @@ local function collect_stable(job)
                 clink.setcoroutineinterval(coroutine.running(), 0)
                 if version ~= state_version or job.repo ~= cache.repo then return response end
             end
-            local status_started = clock()
-            local info = collect_status(st, repo, before.head_branch)
-            local status_duration = clock() - status_started
+            local info, status_duration
+            if early_info and before ~= entry and entry_excludes == repo.exclude_file and
+                concat(entry_files, '\0') == concat(repo.config_files, '\0') and
+                same_signature(entry, before, entry.origin_refs) then
+                info, status_duration = early_info, early_duration
+            end
+            local preview_accepted = info ~= nil
+            early_info = nil
+            if not info then
+                local status_started = clock()
+                info = collect_status(st, repo, before.head_branch)
+                status_duration = clock() - status_started
+            end
             if not info or version ~= state_version or job.repo ~= cache.repo then return response end
+            if not job.preview and not st.text and not st.failed and not repo.remote then
+                show_entry_status(job, info)
+            end
             -- With remote probes disabled there is no ref fingerprint to
             -- collect on a second pass. Git already returned the counts.
             local check_refs = not repo.remote or config.watch_remote_repo or repo.config_branch
@@ -1486,7 +1557,8 @@ local function collect_stable(job)
                 branch, upstream = info.branch, info.upstream
                 repo.ref_branch, repo.ref, full_ref = nil, nil, nil
             else
-                local after = signature(repo, branch, info.upstream, full_ref, true)
+                -- On first entry this verified snapshot already follows Git's exit.
+                local after = preview_accepted and before or signature(repo, branch, info.upstream, full_ref, true)
                 if (repo.remote and not config.watch_remote_repo) or same_signature(before, after) then
                     response.info, response.baseline, response.full_ref = info, after, full_ref
                     response.status_duration = status_duration
@@ -1525,14 +1597,9 @@ local function apply_status(repo, response)
     local status = repo.status
     status.failed, status.unavailable, repo.identity_stale = false, nil, false
     status.retry = nil
-    repo.branch = info.branch or repo.branch
-    status.dirty_branch, status.dirty_dir = info.dirty_branch, info.dirty_dir
-    status.text = render_status(info)
+    set_git_fields(repo, info)
     status.at = response.finished_at
-    status.upstream, status.upstream_prompt = info.upstream, upstream_prompt(info.upstream, info.branch)
     status.baseline, status.full_ref = response.baseline, response.full_ref
-    repo.stash_prompt = info.stash_count > 0 and
-        (config.color.clean .. config.status_format.stashed:format(info.stash_count) .. config.color.reset) or ''
     if info.untracked_refreshed then
         status.untracked_at = response.finished_at
         status.untracked_count, status.untracked_truncated = info.untracked, info.truncated
@@ -1565,7 +1632,9 @@ local function run_collection()
         repo.status.failed = true
         report_error(applied or response)
     end
-    refilter()
+    local already_shown = ok and applied and job.preview and job.preview.info == response.info and
+        not repo.action and repo.state_prompt == '' and repo.fetch_age_prompt == '' and not config.profile
+    if not already_shown then refilter() end
     if ok and applied and response.status_duration then check_fsmonitor_hint(repo, response.status_duration) end
 end
 
@@ -1971,6 +2040,7 @@ function pf:filter()
         end
     end
     start_watcher()
+    repo = display_repo(repo)
     status_stale = repo ~= nil and
         ((inflight ~= nil and inflight.repo == repo) or refresh_pending or repo.status.failed)
 
@@ -2050,7 +2120,7 @@ end
 -- right filter, second in execution line, renders only cached values
 function pf:rightfilter()
     if not active then return end
-    local color, repo = config.color, cache.repo
+    local color, repo = config.color, display_repo(cache.repo)
     local status = repo and repo.status
     -- in a repo the status render must not be an empty string or the right
     -- prompt doesn't get redrawn after async! - with no glyphs still emit colors

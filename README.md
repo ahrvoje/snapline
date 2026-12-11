@@ -11,6 +11,7 @@ Prompt theme for Windows+cmd+[Clink](https://github.com/chrisant996/clink) rende
   * Blank Enter reuses fresh git status without spawning a Git process.
   * Status-neutral commands (```cls```, ```dir```, ```type```, ```git log```, ... with no redirection) also reuse fresh status. The default reuse window is 10 seconds, including blank Enter.
   * On a directory change, Snapline shows the folder immediately. Git resolves the worktree and index in the background. A fresh status can be reused after Git confirms ownership, including through a junction or a quoted path.
+  * On first entry into a local repository, the branch, file counts, upstream, and stash can appear while Snapline verifies the metadata. Operation markers and fetch age follow. Only verified counts enter the cache.
 
 ### Background updates
 

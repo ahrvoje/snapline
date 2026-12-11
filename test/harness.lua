@@ -282,7 +282,7 @@ io.popenyield = function (cmd, mode)
         out = table.concat({'true', gd, common, root, gd .. '\\index'}, '\n') .. '\n'
         if gd == common and workspace ~= gd then out = out .. 'C:\\super\n' end
     elseif cmd:find('rev-parse --symbolic', 1, true) then
-        out = 'refs/remotes/origin/main\n'
+        out = (P.upstream_ref or 'refs/remotes/origin/main') .. '\n'
     elseif cmd:find('config --includes', 1, true) then
         out = P.config_output or 'command line:\0branch.main.merge\nrefs/heads/main\0'
         if P.sparse then out = out .. 'command line:\0core.sparsecheckout\ntrue\0' end
@@ -566,7 +566,7 @@ check(P.lastcmd:find('--show-stash', 1, true) ~= nil, 'status command collects s
 check(P.lastcmd:find('--ignore-submodules=dirty', 1, true) ~= nil and
       P.lastcmd:find('--ignore-submodules=all', 1, true) == nil,
     'status preserves changed submodule commits without scanning nested dirt')
-check(H.refilters == cold_refilters + 1, 'async apply refiltered the prompt')
+check(H.refilters == cold_refilters + 2, 'entry shows counts first, then confirmed action and fetch age')
 left  = H.pf:filter()
 right = H.pf:rightfilter()
 check(P.calls == 1, 'refilter did not spawn another git (session gate)')
@@ -1415,6 +1415,68 @@ local function settled()
 end
 local function has(s, glyph)
     return s:find(glyph, 1, true) ~= nil
+end
+
+do
+    load_two_repos({watch_repo = false})
+    G.repos[ONE].porcelain = PORC_DIRTY
+    P.close_hook = function () P.hold_probe = true end
+    beginedit(); H.pf:filter(); tick()
+    left, right = H.pf:filter(), H.pf:rightfilter()
+    check(P.held_key and color_at(left, 'main') == DIRTY_SGR and color_at(right, '!1') == DIRTY_SGR and
+        has(plain(right), '??1') and has(plain(right), 'origin') and not has(plain(right), '~5d'),
+        'entry renders branch, colors, upstream and counts while metadata validation is blocked')
+    right = enter('cd ..\\two', TWO)
+    check(has(right, '…') and not has(right, '??1'), 'navigation immediately discards a pending preview')
+    P.hold_probe = false
+    check(not has(settled(), '??1') and P.lastcwd == TWO, 'late validation cannot restore the old preview')
+
+    load_two_repos({watch_repo = false})
+    G.repos[ONE].porcelain = PORC_DIRTY
+    P.close_hook = function () P.hold_probe = true end
+    beginedit(); H.pf:filter(); tick()
+    G.repos[ONE].porcelain = PORC_STAGED
+    right = enter('git add .')
+    check(has(right, '…') and not has(right, '??1'), 'mutation drops the preview before the new scan')
+    P.hold_probe = false
+    check(has(settled(), '+1') and not has(plain(H.pf:rightfilter()), '??1'),
+        'the replacement scan owns the counts after a mutation')
+
+    load_two_repos({watch_repo = false})
+    P.close_hook = function () P.config_output = 'incomplete' end
+    beginedit(); H.pf:filter()
+    right = settled()
+    check(has(right, 'git?') and not has(right, '⇣1') and not has(plain(H.pf:filter()), 'main'),
+        'failed validation cannot cache the provisional branch or counts')
+
+    load_two_repos({watch_repo = false, fetch_age_min = false, adaptive_right_prompt = false})
+    CWD.path = TWO
+    beginedit(); H.pf:filter()
+    local redraws = H.refilters
+    settled()
+    check(P.calls == 1 and H.refilters == redraws + 1,
+        'stable entry uses one full status and skips an identical final redraw')
+
+    load_two_repos({watch_repo = false})
+    P.upstream_ref = 'refs/remotes/mirror/topic'
+    G.repos[ONE].porcelain = PORC_BEHIND:gsub('origin/main', 'mirror/topic')
+    P.close_hook = function () G.repos[ONE].porcelain = PORC_CLEAN:gsub('origin/main', 'mirror/topic') end
+    beginedit(); H.pf:filter()
+    right = settled()
+    check(P.calls == 2 and has(right, 'mirror/topic') and not has(right, '⇣1'),
+        'a custom upstream missing from the first snapshot gets a verified scan')
+    P.upstream_ref = nil
+
+    load_two_repos({watch_repo = false})
+    G.repos[ONE].porcelain = PORC_DIRTY
+    P.close_hook = function ()
+        P.config_output = 'command line:\0core.excludesfile\nother-ignore\0command line:\0branch.main.merge\nrefs/heads/main\0'
+        G.repos[ONE].porcelain = PORC_CLEAN
+    end
+    beginedit(); H.pf:filter()
+    right = settled()
+    check(P.calls == 2 and not has(right, '??1') and not has(right, 'git?'),
+        'changing the excludes path during the preview forces a fresh file count')
 end
 
 -- the reported bug: behind arrow of repo one shown in up-to-date repo two
