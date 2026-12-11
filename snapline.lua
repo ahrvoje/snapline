@@ -723,16 +723,23 @@ local function status_records(file, version)
             end
             if pos > #chunk then
                 chunk, pos = file:read(STATUS_SLICE_BYTES) or '', 1
-                if chunk == '' then return prefix ~= '' and prefix or nil, clipped end
+                if chunk == '' then return prefix ~= '' and prefix or nil, 1, clipped end
+            end
+            local newline = chunk:find('\n', pos, true)
+            -- Read ordinary XY records directly from the current buffer.
+            -- Only headers and split or short lines need a separate string.
+            if not keep and newline and newline - pos >= 4 and chunk:byte(pos) ~= B_HASH then
+                local start = pos
+                pos, lines = newline + 1, lines + 1
+                return chunk, start
             end
             keep = keep or (chunk:byte(pos) == B_HASH and 131072 or 4)
-            local newline = chunk:find('\n', pos, true)
             local last, room = (newline or #chunk + 1) - 1, keep - #prefix
             if last - pos + 1 > room then clipped = true end
             if room > 0 then prefix = prefix .. chunk:sub(pos, math.min(last, pos + room - 1)) end
             if newline then
                 pos, lines = newline + 1, lines + 1
-                return prefix, clipped
+                return prefix, 1, clipped
             end
             pos = #chunk + 1
         end
@@ -773,10 +780,12 @@ local function read_status_porcelain(info, scan_untracked)
     local parsed = read_command(status_command(scan_untracked), 'rt', function (file)
         local next_record = status_records(file, info.version)
         while info.version == state_version do
-            local line, clipped = next_record()
+            local line, start, clipped = next_record()
             if line == nil then break end
 
-            local kind = line:byte(1)
+            -- Ignore cmd AutoRun output until Git starts its branch headers.
+            local kind = line:byte(start)
+            if not info.branch and (kind ~= B_HASH or not line:match('^# branch%.')) then kind = nil end
             if kind == B_HASH then
                 local field, value = line:match('^# ([%w%.]+) (.*)$')
                 if field == 'branch.head' or field == 'branch.oid' or field == 'branch.upstream' then
@@ -803,7 +812,7 @@ local function read_status_porcelain(info, scan_untracked)
                 untracked = untracked + 1
             elseif kind == B_1 or kind == B_2 or kind == B_u then
                 entries = entries + 1
-                local x, y = line:byte(3), line:byte(4)
+                local x, y = line:byte(start + 2, start + 3)
                 if kind == B_u or x == B_U or y == B_U or
                     (x == B_A and y == B_A) or (x == B_D and y == B_D) then
                     conflicted = conflicted + 1
@@ -1389,6 +1398,25 @@ local function show_entry_status(job, info)
     refilter()
 end
 
+-- A fixed override count can hide changes to either half of a key/value
+-- pair. Fall back to reloading for malformed or unusually large lists.
+local function config_environment()
+    local count = getenv('GIT_CONFIG_COUNT')
+    local vars = {getenv('GIT_CONFIG_GLOBAL') or '', getenv('GIT_CONFIG_SYSTEM') or '',
+        getenv('GIT_CONFIG_NOSYSTEM') or '', getenv('HOME') or '', getenv('XDG_CONFIG_HOME') or '',
+        getenv('GIT_CONFIG_PARAMETERS') or '', count or ''}
+    if count then
+        local n = git_count(count)
+        if not n or n > 32 then return nil end
+        for i = 0, n - 1 do
+            local key, value = getenv('GIT_CONFIG_KEY_' .. i), getenv('GIT_CONFIG_VALUE_' .. i)
+            if not key or not value then return nil end
+            vars[#vars + 1], vars[#vars + 2] = key, value
+        end
+    end
+    return concat(vars, '\0')
+end
+
 -- Accept porcelain, action and markers only if both metadata observations
 -- describe the same snapshot. Retry config, ref and status changes in place.
 local function collect_stable(job)
@@ -1405,9 +1433,7 @@ local function collect_stable(job)
     -- Clink restores this worker's captured directory before resuming it.
     -- If that directory vanished, never collect from a fallback directory.
     if not same_path(os.getcwd(), cwd) then return response end
-    local config_env = concat({getenv('GIT_CONFIG_GLOBAL') or '', getenv('GIT_CONFIG_SYSTEM') or '',
-        getenv('GIT_CONFIG_NOSYSTEM') or '', getenv('HOME') or '', getenv('XDG_CONFIG_HOME') or '',
-        getenv('GIT_CONFIG_PARAMETERS') or ''}, '\0')
+    local config_env = config_environment()
     local first, held
     -- At the known worktree root a stable gitfile, commondir and config
     -- still identify the repo. In subdirectories a new .git can shadow it
@@ -1416,7 +1442,7 @@ local function collect_stable(job)
     -- worktree up to the root. Without its confirmation Git decides.
     local walk = repo.root and is_below(cwd, repo.root) and same_path(repo.config_base, repo.root) and cwd or nil
     if not repo.discover and not repo.identity_stale and not job.reconcile and (walk or same_path(cwd, repo.root)) and
-        repo.status.baseline and config_env == repo.config_env and not getenv('GIT_CONFIG_COUNT') then
+        repo.status.baseline and config_env and config_env == repo.config_env then
         first = signature(repo, repo.branch, repo.status.upstream, repo.ref_branch == repo.branch and repo.ref or nil,
             nil, nil, walk)
         if first.identity ~= repo.status.baseline.identity or first.config ~= repo.config_stamp then
@@ -1440,7 +1466,8 @@ local function collect_stable(job)
         end
         local st = repo.status
         job.reconcile = reconcile_due(repo)
-        if reused and not job.reconcile and last_input_neutral and st.at and not st.failed and not st.unavailable and
+        if reused and config_env and config_env == repo.config_env and not job.reconcile and
+            last_input_neutral and st.at and not st.failed and not st.unavailable and
             clock() - st.at < config.blank_input_reuse_age and st.baseline and
             same_signature(st.baseline, signature(repo, repo.branch, st.upstream, st.full_ref)) then
             response.reused = true
@@ -1458,7 +1485,7 @@ local function collect_stable(job)
     end
     local branch, upstream = repo.branch, st.upstream
     local full_ref = repo.ref_branch == branch and repo.ref or nil
-    if config_env ~= repo.config_env or getenv('GIT_CONFIG_COUNT') then
+    if not config_env or config_env ~= repo.config_env then
         repo.config_env, repo.config_stamp, st.untracked_at = config_env, nil, nil
     end
     -- Sample the expected config files before Git reads config for a new
@@ -1901,6 +1928,8 @@ local function record_input(line)
         -- the short untracked throttle make the immediately following prompt
         -- reuse a count known to predate that command.
         repo.status.at, repo.status.untracked_at = nil, nil
+        -- Without remote probes there is no config fingerprint to compare.
+        if repo.remote and not config.watch_remote_repo then repo.config_stamp = nil end
     end
 end
 
@@ -2070,51 +2099,55 @@ end
 -- is too narrow.  Command duration is the one per-command historical
 -- measurement and is never intentionally discarded: on very narrow terminals
 -- it outranks cached Git fields, which reappear on the next wider render.
+local RIGHT_ORDER = { 'profile_duration', 'git_status', 'upstream', 'fetch_age', 'stash', 'python', 'command_duration', 'clock' }
 local RIGHT_DROP_ORDER = { 'fetch_age', 'python', 'upstream', 'profile_duration', 'clock', 'git_status', 'stash' }
 
-local function render_segments(segments)
-    local invisible, visible = {}, {}
-    for i = 1, #segments do
-        local seg = segments[i]
-        if seg.on then
-            -- A clean Git status deliberately emits only color controls so
-            -- Clink redraws the async right prompt.  It needs no separator.
-            if seg.zero_width then
-                invisible[#invisible + 1] = seg.text
-            else
-                visible[#visible + 1] = seg.text
-            end
-        end
-    end
-    return concat(invisible) .. concat(visible, ' ')
-end
-
 local function fit_right_prompt(segments)
-    local rendered = render_segments(segments)
-    if not config.adaptive_right_prompt or not left_prompt_cells then return rendered end
-
-    local hint = width_hint()
-    local width = (hint ~= screen.hint and hint) or screen.actual or hint
-    screen.rendered = width
-    if not width then return rendered end
-    local function fits(text)
-        return left_prompt_cells + config.right_prompt_min_gap + console.cellcount(text) <= width
+    local available
+    if config.adaptive_right_prompt and left_prompt_cells then
+        local hint = width_hint()
+        local width = (hint ~= screen.hint and hint) or screen.actual or hint
+        screen.rendered = width
+        if width then available = width - left_prompt_cells - config.right_prompt_min_gap end
     end
-    if fits(rendered) then return rendered end
+    -- Refilters often repeat the same text and width. Compare even the
+    -- hidden fields so a shorter replacement can bring a segment back.
+    local last = screen.segments
+    if last and screen.available == available and last.prefix == segments.prefix then
+        local same = true
+        for i = 1, #RIGHT_ORDER do
+            local key = RIGHT_ORDER[i]
+            if last[key] ~= segments[key] then same = false; break end
+        end
+        if same then return screen.right end
+    end
 
-    for i = 1, #RIGHT_DROP_ORDER do
-        for j = 1, #segments do
-            if segments[j].on and segments[j].key == RIGHT_DROP_ORDER[i] then
-                segments[j].on = false
-                rendered = render_segments(segments)
-                if fits(rendered) then return rendered end
-                break
+    local visible, dropped = {}, {}
+    local function render()
+        local n = 0
+        for i = 1, #RIGHT_ORDER do
+            local key = RIGHT_ORDER[i]
+            if segments[key] ~= '' and not dropped[key] then
+                n = n + 1
+                visible[n] = segments[key]
+            end
+        end
+        return (dropped.git_status and '' or segments.prefix) .. concat(visible, ' ', 1, n)
+    end
+    local rendered = render()
+    if available and console.cellcount(rendered) > available then
+        rendered = ''
+        for i = 1, #RIGHT_DROP_ORDER do
+            local key = RIGHT_DROP_ORDER[i]
+            dropped[key] = true
+            if segments[key] ~= '' then
+                local candidate = render()
+                if console.cellcount(candidate) <= available then rendered = candidate; break end
             end
         end
     end
-    -- Even the command duration cannot physically coexist with the left
-    -- prompt and safety gap.  Returning empty is the only non-clipping result.
-    return ''
+    screen.segments, screen.available, screen.right = segments, available, rendered
+    return rendered
 end
 
 -- right filter, second in execution line, renders only cached values
@@ -2146,20 +2179,17 @@ function pf:rightfilter()
     local duration = last_dur_s ~= nil and last_dur_s >= config.min_duration_display and
         (color.took .. fmt_duration(last_dur_s) .. color.reset) or ''
 
-    local segments = {
-        { key = 'profile_duration', text = status and status.duration or '' },
-        { key = 'git_status',       text = git_text, zero_width = git_zero_width },
-        { key = 'upstream',         text = status and status.upstream_prompt or '' },
-        { key = 'fetch_age',        text = repo and repo.fetch_age_prompt or '' },
-        { key = 'stash',            text = repo and repo.stash_prompt or '' },
-        { key = 'python',           text = cache.python_prompt },
-        { key = 'command_duration', text = duration },
-        { key = 'clock',            text = color.now .. date('%H:%M:%S') .. color.reset },
-    }
-    for i = 1, #segments do
-        segments[i].on = segments[i].text ~= ''
-    end
-    return fit_right_prompt(segments)
+    return fit_right_prompt({
+        prefix = git_zero_width and git_text or '',
+        profile_duration = status and status.duration or '',
+        git_status = git_zero_width and '' or git_text,
+        upstream = status and status.upstream_prompt or '',
+        fetch_age = repo and repo.fetch_age_prompt or '',
+        stash = repo and repo.stash_prompt or '',
+        python = cache.python_prompt,
+        command_duration = duration,
+        clock = color.now .. date('%H:%M:%S') .. color.reset,
+    })
 end
 
 function pf:surround()

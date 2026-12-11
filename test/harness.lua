@@ -1418,6 +1418,27 @@ local function has(s, glyph)
 end
 
 do
+    -- Hold the clock constant to isolate the layout cache from a second rollover.
+    local original_date = os.date
+    os.date = function () return '12:00:00' end
+    load_two_repos({watch_repo = false})
+    os.date = original_date
+    G.repos[ONE].porcelain = PORC_DIRTY
+    beginedit(); H.pf:filter(); settled()
+    H.console_width = console.cellcount(H.pf:filter()) + 4 + console.cellcount('+1 0ms')
+    local measure, calls = console.cellcount, 0
+    console.cellcount = function (s) calls = calls + 1; return measure(s) end
+    local narrow = H.pf:rightfilter()
+    local first = calls
+    check(first > 0 and H.pf:rightfilter() == narrow and calls == first,
+        'identical narrow redraw skips all right prompt width measurements')
+    console.cellcount = measure
+    G.repos[ONE].porcelain = PORC_STAGED
+    enter('git add .')
+    check(settled() == '+1 0ms', 'shorter Git status reappears at the same width')
+end
+
+do
     load_two_repos({watch_repo = false})
     G.repos[ONE].porcelain = PORC_DIRTY
     P.close_hook = function () P.hold_probe = true end
@@ -1964,6 +1985,13 @@ do
     check(not has(plain(H.pf:filter()), ' sp '), 'the first config origin is watched behind cmd AutoRun output')
     os.remove(included)
 
+    load_two_repos({status_entry_limit = 1})
+    P.autorun = 'using local tools\r\n1 file copied\r\n2 jobs\r\n? ready\r\n'
+    beginedit(); H.pf:filter()
+    right = settled()
+    check(has(right, '⇣1') and not has(right, '≥'),
+        'cmd AutoRun output cannot consume the status entry limit')
+
     load_two_repos(nil)
     P.autorun, P.remote = AUTORUN, true
     beginedit(); H.pf:filter(); settled()
@@ -2113,6 +2141,29 @@ do
     discoveries = P.discoveries
     enter('git add .'); settled()
     check(P.discoveries == discoveries + 1, 'an unwatched remote repository keeps Git discovery below its root')
+    P.sparse = true
+    enter('git sparse-checkout init'); settled()
+    check(has(plain(H.pf:filter()), ' sp '), 'a mutating command refreshes unwatched remote config')
+
+    load_two_repos({watch_repo = false})
+    P.env.GIT_CONFIG_COUNT, P.sparse = '1', true
+    P.env.GIT_CONFIG_KEY_0, P.env.GIT_CONFIG_VALUE_0 = 'core.sparseCheckout', 'true'
+    beginedit(); H.pf:filter(); settled()
+    check(has(plain(H.pf:filter()), ' sp '), 'the environment override enables sparse checkout')
+    local reads, discoveries = P.config_reads, P.discoveries
+    G.repos[ONE].porcelain = PORC_STAGED
+    enter('git add .')
+    check(has(settled(), '+1') and P.config_reads == reads and P.discoveries == discoveries,
+        'unchanged Git environment overrides need only a verified status refresh')
+    P.env.GIT_CONFIG_VALUE_0, P.sparse = 'false', false
+    enter('set GIT_CONFIG_VALUE_0=false'); settled()
+    check(not has(plain(H.pf:filter()), ' sp '), 'changing an override value reloads config')
+    P.env.GIT_CONFIG_KEY_0, P.sparse = 'other.key', true
+    enter('set GIT_CONFIG_KEY_0=other.key'); settled()
+    check(has(plain(H.pf:filter()), ' sp '), 'changing an override key reloads config')
+    P.env.GIT_CONFIG_COUNT, P.sparse = nil, false
+    enter('set GIT_CONFIG_COUNT='); settled()
+    check(not has(plain(H.pf:filter()), ' sp '), 'removing GIT_CONFIG_COUNT refreshes cached config')
 
     -- Git names the same system and global config files for most repositories.
     load_two_repos({watch_repo = false})
