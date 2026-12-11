@@ -685,7 +685,7 @@ local function status_command(scan_untracked)
         -- "dirty" ignores expensive nested submodule worktree scans but still
         -- reports a changed submodule commit recorded by the parent.
         cmd = git.makecommand('status --porcelain=v2 --branch --show-stash' ..
-            (scan_untracked and ' --untracked-files=normal' or ' --untracked-files=no') ..
+            (scan_untracked and ' --untracked-files=all' or ' --untracked-files=no') ..
             (config.status_include_submodules and '' or ' --ignore-submodules=dirty') ..
             (config.ahead_behind and '' or ' --no-ahead-behind'))
         status_commands[scan_untracked] = cmd

@@ -635,7 +635,7 @@ P.stash_count = 0
 endedit('echo x > newfile.txt')
 beginedit(); H.pf:filter(); tick(); H.pf:filter()
 check(P.calls == cu + 1, 'mutating command triggered status immediately')
-check(P.lastcmd:find('--untracked-files=normal', 1, true) ~= nil,
+check(P.lastcmd:find('--untracked-files=all', 1, true) ~= nil,
     'mutating command invalidated throttled untracked count')
 right = H.pf:rightfilter()
 check(plain(right):find('??1', 1, true) ~= nil, 'new untracked entry shown immediately')
@@ -883,7 +883,7 @@ check(bench_out:find('snapline left + right', 1, true) ~= nil,
 check(#bench_commands == 52, 'bench runs 25 measured collections plus one warmup per scan mode')
 local full_scans, reused_scans = 0, 0
 for i = 1, #bench_commands do
-    if bench_commands[i]:find('--untracked-files=normal ', 1, true) then full_scans = full_scans + 1 end
+    if bench_commands[i]:find('--untracked-files=all ', 1, true) then full_scans = full_scans + 1 end
     if bench_commands[i]:find('--untracked-files=no ', 1, true) then reused_scans = reused_scans + 1 end
 end
 check(full_scans == 26 and reused_scans == 26, 'bench measures full scans and untracked-count reuse separately')
@@ -1654,7 +1654,7 @@ do
     P.porcelain = PORC_CLEAN
     write_fixture(tracking, 'moved-again\n')
     right = settled()
-    check(not has(right, '≥') and has(P.lastcmd, '--untracked-files=normal'),
+    check(not has(right, '≥') and has(P.lastcmd, '--untracked-files=all'),
         'ref-only refresh after truncation requests complete untracked data')
 
     load_snapline(nil)

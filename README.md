@@ -15,6 +15,7 @@ Prompt theme for Windows+cmd+[Clink](https://github.com/chrisant996/clink) rende
 ### Background updates
 
   * Collects status, upstream counts, and stash count in one async porcelain process. There is no separate stash process or synchronous stash probe.
+  * `??N` counts individual untracked files, including files inside new directories. Git's ignore rules apply.
   * Reuses the untracked count between full scans (2 seconds by default); commands that can change files force a full scan.
   * Async status survives Enter: on a slow repo the refresh lands on a later prompt instead of being canceled and restarted by every command.
   * A separate Clink process reads the effective index, config sources, excludes file, operation markers, and loose, packed and reftable refs. By default the watcher checks every two seconds. It samples up to 16 KiB plus a 512-byte tail per metadata file and watches up to 12 additional config sources.
